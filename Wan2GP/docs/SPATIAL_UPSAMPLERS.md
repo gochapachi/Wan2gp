@@ -6,6 +6,43 @@ registered in `postprocessing/spatial_upsamplers.py`. Each upsampler declares it
 capabilities through a handler object; the registry owns dropdown state, value
 parsing, validation helpers, config nesting, downloads and dispatch.
 
+## Real-time video
+
+Vidu S3 Avatar, Vidu S3 Edit and WearAct use `"model_upsamplers": {"spatial": "realtime", "temporal": "realtime"}`.
+The live menus and generation validation resolve these slots from the registered handlers. Late Post Processing keeps the full list.
+A slot can still specify an explicit list of method IDs.
+
+For a real-time video processor, declare `"realtime": true` in `query_upsampler_def()` or `query_temporal_upsampler_def()`
+and implement `open_stream(value, width, height, fps, parameter_values)`. The stream exposes `output_width`, `output_height`,
+`frame_multiplier`, `warmup()`, `process_frames(frames, emit=None)` and `release()`. Consume contiguous chunks of RGB byte
+frames in order. Return the processed frames or publish each piece through `emit` and return the frame count. Maintain any
+history across calls. An optional `restart()` resets history when Soulmancer hands off a matching spatial stream to another turn.
+
+Deepy's `wangp_postprocess(media="video")` lists available live method IDs under `realtime`. The action contract and the
+processor catalog report a boolean for each upsampler. Installation status is separate. A real-time processor supports
+streaming, though its speed on a given GPU depends on frame size and the workload alongside it.
+
+**FSRCNN** supports ×1.5 and ×2 for images and video. It runs the [original FSRCNN network](https://github.com/Saafke/FSRCNN_Tensorflow)
+at ×2 on luminance, resizes that result for ×1.5 and interpolates color and alpha at the output size. The
+[converted FP16 weights and license](https://huggingface.co/DeepBeepMeep/Wan2.1/tree/main/FSRCNN) download on demand.
+
+## ObsSplat video upsampling
+
+Select **ObsSplat** in Spatial Upsampling for **2×** or **4×** resolution, or in Temporal Upsampling for **2×** frame rate.
+The temporal option alone keeps every original frame and fills the gaps. Selecting ObsSplat in both menus automatically
+shares motion estimation and reconstruction in one pass. Mixing methods keeps the usual temporal-then-spatial order.
+The same choices work during generation, on models with live upsampling, and in Late Post Processing.
+For example, choosing 2× in both menus turns a 640 × 360 video at 24 fps into a 1280 × 720 video at 48 fps.
+Each pair of source frames gains one midpoint, so 25 frames become 49 with the same first and last timestamps.
+
+Start with a small input for live video. [ObsSplat](https://github.com/latrixlabs/obs-splat) reconstructs at 4× internally
+even when you request 2× or only want more frames. For larger inputs, Late Post Processing gives the model more time
+to work. At a detected cut, the last picture holds until the new shot starts.
+
+Both selectors share one checkpoint. For manual installation, place the
+[ObsSplat weights](https://huggingface.co/LatrixLabs/obs-splat/blob/main/obssplat.safetensors)
+at `obssplat/obssplat.safetensors` under your checkpoints folder.
+
 ## Upsampler types
 
 **MiniMax H3 VAE** is available in Spatial Upsampling during H3 video or image
@@ -33,6 +70,50 @@ Decoded-media handlers also declare `postprocessing_category`:
 - `refiner`: improves decoded media without necessarily resizing it. A refiner
   may omit `multipliers`; WanGP then hides the Scale control and serializes the
   bare method id.
+- `vectorizer`: redraws an image as a vector drawing. The output is the drawing
+  itself, or an image of it with the drawing saved beside it.
+
+## Kandinsky SR 2.0
+
+Choose **Kandinsky ImageSR 2.0** for ×2 or ×4 image enlargement. Creativity
+ranges from 0 to 8. The default, 4, uses the released timestep for each scale.
+One transformer step refines each overlapping 1024-pixel output tile. ImageSR
+uses the shared FLUX.1 VAE and its own transformer, with postprocessor memory
+profile 0 and the shared transformer precision setting. INT8 selects ConvRot.
+Both ImageSR transformer variants download directly to the checkpoint root.
+[ImageSR checkpoint files](https://huggingface.co/DeepBeepMeep/Kandinsky5/tree/main)
+
+Kandinsky Video SR 2.0 is disabled in the upsampler registry.
+
+## Unlimited-SVG Vectorizer
+
+Choose **Unlimited-SVG Vectorizer** to redraw an image as an editable SVG
+drawing: shapes, strokes, gradients and text become vectors you can open and edit
+in any vector editor or browser. The drawing has the size of the source image.
+
+- **Output**: **SVG** (default) saves the drawing itself in the gallery; it can be
+  zoomed without losing sharpness, and wherever WanGP needs pixels (as a start or
+  reference image, in post processing) it uses the drawing at its own size.
+  **PNG + SVG File** saves an image of the drawing with the SVG file beside it,
+  under the same name. **PNG Only** keeps just the image.
+
+- **Drawing Style**: **Exact** follows the picture closely and keeps geometry and
+  text precise: choose it for logos, icons, diagrams, charts and illustrations.
+  **Artistic** varies its strokes: choose it for photos and paintings, which
+  become stylized drawings.
+- **Maximum Drawing Length**: detailed pictures need long drawings. A drawing
+  that reaches the limit is finished by closing its open elements, so its last
+  shapes may be missing.
+- When a drawing starts repeating the same shapes (Exact style on a detailed
+  photo can), it is resumed where the repetition began with varied strokes, and
+  usually finishes on its own.
+- Open the **Preview** panel while it runs to watch the drawing being built: your
+  browser draws it as it is written. Click it for an enlarged view that keeps
+  updating and can be zoomed.
+
+A simple logo takes seconds; a detailed picture can take a few minutes. It is
+offered in Post Processing for image outputs, in Late Post Processing and in
+Media Flow.
 
 ## FlashVSR Versions
 
@@ -127,15 +208,25 @@ class MyUpsampler:
                 "description": "Optional refinement instructions.",
             }]},
             "source_audio_conditioning": False,            # request source audio in late postprocessing
+            "side_files": False,                           # True: upscale() receives side_files (see below)
+            "preview_interval": None,                      # seconds: upscale() receives preview_callback (see below)
         }
 
     def is_upsampling(self, value): ...                    # does this handler own the value?
     def split_value(self, value): ...                      # -> (method, scale) or None
     def build_value(self, method, scale): ...              # -> value or None
     def validate_upsampling(self, value, image_mode): ...  # -> "" or error text
+    def query_chunking(self, value): ...                   # optional: how a long video is processed by chunks (see Long videos)
     # postprocessing type only:
     def upscale(self, sample, value, *, seed, ..., abort_callback, progress_callback): ...
     # progress_callback(phase, current=None, total=None, unit=None): unit (e.g. "tiles") labels the counter, default "steps"
+    # side_files (when declared): a dict to fill with companions of the output, suffix -> bytes (".svg" saves <output name>.svg)
+    # preview_callback (when preview_interval is declared): if preview_callback.due(): preview_callback(image), or
+    #   preview_callback.render(make_image) to build the picture on a helper thread (then preview_callback.wait() before returning);
+    #   image may also be postprocessing.preview.SvgPreview(markup), drawn by the browser
+    # side_files[shared.utils.side_files.MAIN_MEDIA] = (".svg", bytes): a file saved as the output instead of the returned picture
+    #   image: a PIL image or a [C, H, W] / [C, F, H, W] tensor (uint8, or float in [-1, 1]); due() is False while the Preview
+    #   panel is closed and until preview_interval seconds have passed since the last preview, so build the picture only when due
     def download(self, process_files, send_cmd=None, status_text=None, spatial_upsampling=None): ...
     def query_checkpoint_inventory(self): ...                 # all checkpoint variants, independent of the selected settings; see PLUGINS.md
     def load_upsampler(self, value, **kwargs): ...            # optional pre-dispatch load hook
@@ -202,6 +293,82 @@ compatibility, model exclusions and `method_available(method)` still apply;
 restoring a hidden choice never makes an unavailable method usable. Handlers
 without this hook show all their available methods.
 
+### Queue-time request validation
+
+Spatial, temporal and audio handlers can implement `validate_request(self, value, context)`. Return an empty string to accept the request or a user-facing error message to stop it before queueing. The UI shows the message with `gr.Info`. API callers receive the same validation error.
+
+`value` is the selected method, including its multiplier where applicable. `context.slot` names the setting, such as `spatial_upsampling` or `postprocess_audio`. Read `context.settings` for the available task parameters and `context.source` for the selected media in late postprocessing. `context.input_size()` resolves the visual width and height on demand and returns `None` when the dimensions are unknown. Keep validation read-only and free of model loads or downloads.
+
+### Long videos: chunk rules
+
+A long video is upsampled a chunk at a time, so that it never has to fit in
+memory: in Late Post Processing, for the Source Video of a continued
+generation, and in Media Flow. WanGP does not know any upsampler: each one
+declares how its chunks are cut and joined through `query_chunking(value)`,
+which returns an object with the fields below. Every field is optional. An
+upsampler without `query_chunking` receives its video in one piece.
+
+| Field | Meaning |
+|---|---|
+| `get_chunk_frames(frames_count)` | Frames of a chunk when the model has a window of its own. Without it WanGP sizes the chunks by memory (Media Flow: the user's Chunk Size). |
+| `chunk_frame_step` | Chunks sized by WanGP hold `n * chunk_frame_step + 1` frames. Default 1. |
+| `minimum_requested_frames` | Fewest frames of a chunk. Default 1. |
+| `overlap_frames`, `get_overlap_frames(chunk_frames)` or `get_overlap_frames_for_target(chunk_frames, value)` | Source frames a chunk shares with the one before it. Default 0. |
+| `crossfade_overlap_outputs` | `True`: the shared frames fade from the previous chunk's output to this one's. `False` (default): they are this chunk's. |
+| `overlap_output_split(overlap_frames)` | With `crossfade_overlap_outputs`: how many shared frames are kept from the previous chunk, the others being this chunk's. `None` fades. |
+| `output_write_range(returned_frames, source_write_start=, source_write_end=, next_overlap_frames=)` | The output frames kept from a chunk, for an upsampler that does not return one frame per source frame. |
+| `carries_cache(value)` | `True`: `upscale()` is called with `return_continue_cache=True`, and what it returns beside the frames reaches the next chunk as `continue_cache`. |
+| `release_continue_cache()` | Called after the last chunk, or when the video is stopped. |
+
+Each chunk is one `upscale()` call, which also receives `frame_offset`, the
+place of its first frame in the video. `audio_frame_offset` locates its first
+frame in the supplied `source_audio_path` or `audio_waveform`, at `fps`.
+The wrapper selects the matching audio segment using this offset. It defaults
+to zero for audio already trimmed to the supplied video, as in Media Flow and
+generated windows; their global `frame_offset` still addresses the original
+video. LTX-2 reuses its native audio-window slicer for both cases; its Detail
+Refiner ignores audio. Choose the join that matches the model:
+
+- **Frames that do not depend on their neighbours** (a resize): return
+  `postprocessing.chunking.FRAME_BY_FRAME`. Any chunk gives the frames of the
+  whole video.
+- **Independent runs that invent detail:** declare a few `overlap_frames` and
+  `crossfade_overlap_outputs = True`, so that the texture of one chunk turns
+  into the next one's over the shared frames instead of changing in one frame.
+- **A model that continues from its own state:** declare `carries_cache` and
+  hand that state from chunk to chunk. No fade is needed when the shared frames
+  come out the same in both chunks.
+- **A model that builds each frame from the ones before it, without a state to
+  hand over:** a chunk starts cold. Share enough frames for it to settle and
+  fade them (`crossfade_overlap_outputs = True`); DLSS 5 shares 16. One shared
+  frame leaves a visible change at every chunk start.
+
+Check a declaration on the real model: process a video by chunks and in one
+piece, then compare the change from frame to frame across each chunk start.
+
+A video that fits in memory is still processed in one call. Declaring
+`source_audio_conditioning` does not prevent chunking: an upsampler declaring
+chunk rules must handle the supplied audio offset. A video going through a
+frame interpolator and an upsampler that both need neighbouring frames still
+receives processing in one piece.
+
+```python
+class MyChunkRules:
+    overlap_frames = 4
+    crossfade_overlap_outputs = True
+
+    def get_overlap_frames(self, chunk_frames):
+        return min(self.overlap_frames, chunk_frames - 1)
+
+class MyUpsampler:
+    def query_chunking(self, value):
+        return MyChunkRules()
+```
+
+The built-in upsamplers return the object that also describes their Media Flow
+process (`postprocessing/<name>/process_handler.py`), so both read the same
+rules.
+
 ### Borrowing the loaded generation model
 
 A postprocessor that can run through an already loaded generation pipeline may
@@ -255,6 +422,9 @@ gallery item, and `media_flow` exposes scalar controls for the currently selecte
 Media Flow spatial process. A parameter can still be inferred and passed by
 WanGP when it is absent from a UI context; H3, for example, receives generation
 prompt/reference data without showing redundant controls during generation.
+
+Set `tooltip_label` on a scalar parameter to show its description on hover over
+that label. Clicking the label or pressing Enter while it has focus expands the same help.
 
 The UI shows the parameters of the two selected processors (the spatial one's,
 then the temporal one's) in a fixed set of shared inputs, two per line: sliders,
@@ -391,7 +561,9 @@ each processor's own minimum. **Manual Choice** shows a preload amount in MB;
 the effective amount is the greater of that value and the processor's minimum.
 **Dynamic** lets memory profile 0 adapt preload to available VRAM. Whole-model
 requirements remain intact. These controls affect model preload, not a hard
-limit on total VRAM consumed by processing.
+limit on total VRAM consumed by processing. They are not used with Memory Profile
+0+ as the default for videos: processors then stay in VRAM after use and give it
+to the models that run.
 
 The most recently used spatial processor stays loaded in RAM for reuse. Switching
 to another processor releases it, as does changing the shared VRAM policy.

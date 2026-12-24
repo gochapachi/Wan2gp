@@ -46,7 +46,7 @@ function applyTheme() {
   document.documentElement.dataset.theme = theme;
 }
 applyTheme();
-window.addEventListener('focus', applyTheme);
+window.addEventListener('focus', () => { applyTheme(); mounted?.refreshSingerVoice?.(); });
 
 export const actions = {
   async ops(ops, { quiet = false } = {}) {
@@ -86,9 +86,9 @@ export const actions = {
     renderSide();
     mounted?.selection?.();
   },
-  async direct(task, message = '', shots = [], { show = false } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open
+  async direct(task, message = '', shots = [], { show = false, newVersion = true } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open
     try {
-      const status = await api.direct(state.pid, task, message, shots);
+      const status = await api.direct(state.pid, task, message, shots, newVersion);
       state.directorBaseline = structuredClone(state.doc);
       state.live = { text: '', tools: [], status: null, progress: null, running: true, task, summary: null };
       if (show || !(state.side === 'inspector' && state.selection.size)) state.side = 'director';  // a shot being looked at stays in view
@@ -97,6 +97,12 @@ export const actions = {
       renderTopbar();
       return status;
     } catch (error) { toast(error.message, 'error', 7000); }
+  },
+  async queue(text) {  // for after the current task
+    try { await api.queue(state.pid, text); } catch (error) { toast(error.message, 'error', 6000); }
+  },
+  async unqueue(index) {
+    try { await api.unqueue(state.pid, index); } catch (error) { toast(error.message, 'error', 6000); }
   },
   async steer(text) {
     try { await api.steer(state.pid, text); } catch (error) { toast(error.message, 'error', 6000); }
@@ -229,7 +235,7 @@ const refreshDoc = debounce(async () => {
 }, 120);
 
 // The showrunner streams its words and steps many times a second, and a render its progress: the page shows them at most ten times a second.
-const drawLive = throttle(() => { director?.live?.(); renderTopbar(); });
+const drawLive = throttle(() => { director?.live?.(); inspector?.update?.(); renderTopbar(); });  // the shot panel redraws only when its buttons change
 const drawProgress = throttle(() => { mounted?.progress?.(); renderTopbar(); });  // the pill says how far the user's renders are
 
 function eventsFor(pid) {
@@ -268,6 +274,18 @@ function eventsFor(pid) {
       else state.renders[event.shot] = event.progress ?? 0;
       drawProgress();
     },
+    song_voice: event => {  // the song sung in another voice, changed from the Brief
+      state.songVoice = event.done ? null : { progress: event.progress, status: event.status };
+      if (event.error) toast(`The singer's voice could not be changed: ${event.error}`, 'error', 8000);
+      else if (event.done) toast('The song is sung in its new voice. The former version is in the bin.', 'ok');
+      mounted?.songVoice?.();
+    },
+    upscale: event => {  // a version made larger, from Deliver
+      state.upscaling = event.done ? null : event;
+      if (event.error) toast(`The version could not be upscaled: ${event.error}`, 'error', 8000);
+      else if (event.done) toast('The upscaled version is ready: it is the newest in Versions.', 'ok');
+      mounted?.upscaling?.();
+    },
     assemble: event => {
       if (!state.userAssembling) {  // an assembly the user started reports on its own button
         if (event.state === 'done') toast('The edit is assembled: watch it in Deliver.', 'ok');
@@ -281,6 +299,7 @@ function eventsFor(pid) {
 // After events were missed (the page was hidden or the connection dropped): the production, its renders and the showrunner's state now.
 async function catchUp() {
   state.renders = {};  // a render still running reports again with its next progress
+  mounted?.refreshSingerVoice?.();  // the SeedVC choice may have changed while Configuration was open
   refreshDoc();
   let changed = true;
   try {
@@ -296,6 +315,7 @@ async function catchUp() {
   mounted?.progress?.();
   if (!changed) return;  // the showrunner's state is unchanged: its panel and the top bar stay as they are (no flash when the tab comes back)
   director?.live?.();
+  inspector?.update?.();
   conversation?.catchUp();
   renderTopbar();
 }
@@ -380,15 +400,17 @@ function renderTopbar() {
     <div class="stages">${STAGES.map(([key, label], index) => `${index ? icon('chevron', 'stage-arrow') : ''}<button class="stage ${index < stageIndex ? 'done' : index === stageIndex ? 'current' : ''} ${key === openStage() ? 'open' : ''}" data-stage="${key}" title="${label}: ${STAGE_VIEWS[key][2]}"><span class="dot">${index < stageIndex ? icon('check') : index + 1}</span><span>${label}</span></button>`).join('')}</div>
     <button class="btn ghost icon" id="undo" title="Undo (Ctrl+Z)">${icon('undo')}</button>
     <button class="btn ghost icon" id="redo" title="Redo (Ctrl+Shift+Z)">${icon('redo')}</button>
-    <button class="director-pill" id="pill"></button>
+    <div class="director-status"><button class="director-pill" id="pill"></button></div>
     ${guideButton()}${themeButton()}`;
   const tab = document.querySelector('#side [data-panel="director"]');
   tab?.classList.toggle('working', !!working);
   tab?.classList.toggle('turn', !!next);
   renderNextStep();
   // the pill changes in place: a render's progress redraws it every few seconds, where the title being typed and the buttons being pressed would be lost
-  const pill = { className: `director-pill ${working || renders ? 'working' : ''} ${next ? 'turn' : ''} ${performance.now() < callingUntil ? 'call' : ''}`, title: next ? `Your turn: ${next.text}` : renders?.title || 'Showrunner',
-                 innerHTML: `<span class="avatar">${icon('director')}</span>${next ? `<span class="state">Your turn: ${esc(next.label)}</span>` : `<span>Showrunner</span><span class="state">${esc(directorLabel(doc))}</span>`}` };
+  const label = next ? `Your turn: ${next.label}` : directorLabel(doc);
+  const pill = { className: `director-pill ${working || renders ? 'working' : ''} ${next ? 'turn' : ''} ${performance.now() < callingUntil ? 'call' : ''}`,
+                 title: next ? `Your turn: ${next.text}` : renders?.title || `Showrunner: ${label}`,
+                 innerHTML: `<span class="avatar">${icon('director')}</span>${next ? '' : '<span class="director-name">Showrunner</span>'}<span class="state">${esc(label)}</span>` };
   const drawn = draw(bar, html), shown = bar.querySelector('#pill'), key = Object.values(pill).join('|');
   if (shown.dataset.shown !== key) Object.assign(shown, pill).dataset.shown = key;
   if (!drawn) return;
@@ -492,7 +514,7 @@ export function activity(live) {
   return shot ? `Shooting ${shot[1]} · ${shot[2]} of ${shot[3]}` : phase;
 }
 
-// Renders the user started without the showrunner (Render now, Reshoot): their shots show rendering from the click, the one WanGP works on
+// Renders the user started without the showrunner (Render now, Render again): their shots show rendering from the click, the one WanGP works on
 // reports its progress, with the neighbours a remake renders together with it.
 function userRenders(doc) {
   const shots = doc.shots.filter(shot => shot.status === 'rendering');
@@ -577,7 +599,7 @@ function renderSide() {
   side.querySelector('#side-deepy').classList.toggle('hidden', state.side !== 'deepy');
   inspector.update(state.doc);
   director.update(state.doc);
-  conversation.visible(state.sideOpen && state.side === 'deepy');
+  conversation?.visible(state.sideOpen && state.side === 'deepy');
   renderRail();
 }
 function loadDeepyTab() {
