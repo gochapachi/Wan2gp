@@ -4,8 +4,11 @@ from __future__ import annotations
 import html
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, Callable
 
 import gradio as gr
@@ -513,6 +516,9 @@ def bind_deepy_chat_ui(
 
     def _session_catalog(active_id="", active_session=None):
         sessions = handlers.list_saved_sessions()
+        if active_session is not None and active_session.plugin_agent_id:
+            # Show the live conversation without making the plugin's private folder a saved-session choice.
+            return sessions, gr.update(choices=[(active_session.storage_title, "")], value="")
         live_id = str(getattr(active_session, "storage_session_id", "") or "")
         if live_id and all(str(item.get("id", "") or "") != live_id for item in sessions):
             sessions.insert(0, session_store.session_metadata(active_session))
@@ -563,7 +569,7 @@ def bind_deepy_chat_ui(
             gr.update(value=reset_label),
             gr.update(visible=requested),
             gr.update(visible=not requested),
-            *(gr.update(interactive=enabled) for _component in range(7)),
+            *(gr.update(interactive=enabled and not (hybrid and hybrid._session.plugin_agent_id)) for _component in range(7)),
             gr.update(value=settings["gallery_media_mode"], interactive=enabled),
             gr.update(value=session_store.RESET_MODE_RESET, interactive=False),
             gr.update(visible=normalize_deepy_session_mode(settings["multi_session"]) == DEEPY_MULTI_SESSION_SELECTABLE),
@@ -620,7 +626,13 @@ def bind_deepy_chat_ui(
 
         session = get_or_create_assistant_session(state_value)
         try:
-            prefill_tokens, replay_stream = handlers.prefill_restored_session_context(state_value, replay_pending=True)
+            updates = SimpleQueue()
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="Deepy session prefill") as worker:
+                result = worker.submit(copy_context().run, handlers.prefill_restored_session_context, state_value, replay_pending=True, on_status=updates.put)
+                result.add_done_callback(lambda _: updates.put(None))
+                for event in iter(updates.get, None):
+                    yield event, gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+                prefill_tokens, replay_stream = result.result()
         except Exception as exc:
             reason = str(exc).strip() or exc.__class__.__name__
             warning = f"Deepy session could not be restored: {reason}"

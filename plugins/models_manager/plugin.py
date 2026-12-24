@@ -7,7 +7,7 @@ import stat
 from collections import defaultdict
 from shared.utils.plugins import WAN2GPPlugin
 from shared.utils import files_locator as fl
-from shared import model_dropdowns
+from shared import config_groups, model_dropdowns
 from shared.gradio.app_icons import icon as app_icon
 from mmgp import quant_router
 
@@ -81,7 +81,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
 
     def create_model_ui(self):
         with gr.Column():
-            gr.HTML(f'<div class="ckpt-heading"><div><h3>Models Manager</h3><p>Shared files are used by multiple models or variants and count once in each total.</p></div><button type="button" class="wangp-model-manager-link" data-app-route="plugin_configuration" data-ckpt-return title="Back to Configuration [Alt+M]">{app_icon("back")} <span>Back to Configuration</span> <kbd>Alt+M</kbd></button></div>')
+            gr.HTML(f'<div class="ckpt-heading"><div><h3>Models Manager</h3><p>Shared files are used by multiple models or variants and count once in each total.</p></div><button type="button" class="wangp-action-pill" data-app-route="plugin_configuration" data-ckpt-return title="Back to Configuration [Alt+M]">{app_icon("back")} <span>Back to Configuration</span> <kbd>Alt+M</kbd></button></div>')
             with gr.Row():
                 with gr.Column(scale=5):
                     self.stats_html = gr.HTML()
@@ -123,9 +123,10 @@ class modelsManagerPlugin(WAN2GPPlugin):
             inputs=[],
             outputs=[self.filter_input],
             show_progress="hidden",
-        )
+        ).then(fn=None, js="() => window.wangpModelInventoryFinished()", api_name=False)
 
-        self.filter_button.click(
+        gr.on(
+            triggers=[self.filter_button.click, self.filter_input.submit],
             fn=self._build_filtered_tree,
             inputs=[self.filter_input],
             outputs=model_outputs,
@@ -307,16 +308,8 @@ class modelsManagerPlugin(WAN2GPPlugin):
             window.updatemodelInput("model_action_input", payload);
         };
 
-        function ismodelTabActive() {
-            const root = modelRoot();
-            const tabs = root.querySelectorAll('button[role="tab"]');
-            for (const tab of tabs) {
-                if (tab.getAttribute('aria-selected') === 'true') {
-                    const label = (tab.textContent || '').trim();
-                    if (label === 'Models Manager') return true;
-                }
-            }
-            return false;
+        function activeAppTab() {
+            return modelRoot().querySelector('.wangp-native-app-tabs > .tab-wrapper button[data-tab-id][aria-selected="true"]');
         }
 
         function triggermodelRefresh() {
@@ -325,52 +318,16 @@ class modelsManagerPlugin(WAN2GPPlugin):
             if (btn) btn.click();
         }
 
-        function triggermodelFilter() {
-            const root = modelRoot();
-            const btn = root.querySelector('#ckpt_filter_btn button') || root.querySelector('#ckpt_filter_btn');
-            if (btn) btn.click();
-        }
-
-        function setupmodelFilterEnter() {
-            const root = modelRoot();
-            const input = root.querySelector('#ckpt_filter_input textarea, #ckpt_filter_input input');
-            if (!input || input.dataset.ckptEnterBound === '1') return;
-            input.dataset.ckptEnterBound = '1';
-            input.addEventListener('keydown', (evt) => {
-                if (evt.key !== 'Enter') return;
-                evt.preventDefault();
-                evt.stopPropagation();
-                triggermodelFilter();
-            });
-        }
-
-
         let ckptTabWasActive = false;
-        let ckptRefreshBusy = false;
         let ckptRefreshStartedAt = 0;
-
-        function waitForRefreshReady() {
-            const root = modelRoot();
-            const treeRoot = root.querySelector('.ckpt-stats');
-            if (treeRoot && treeRoot.dataset.status === 'ready') {
-                ckptRefreshBusy = false;
-                setupmodelFilterEnter();
-                return;
-            }
-            if (ckptRefreshStartedAt && Date.now() - ckptRefreshStartedAt > 60000) {
-                ckptRefreshBusy = false;
-                setupmodelFilterEnter();
-                return;
-            }
-            setTimeout(waitForRefreshReady, 400);
-        }
+        window.wangpModelInventoryFinished = () => { ckptRefreshStartedAt = 0; };
 
         function startmodelBuild() {
-            if (ckptRefreshBusy) return;
-            ckptRefreshBusy = true;
+            // A lost connection can discard the completion notification.
+            // Permit the next visit to retry after the existing timeout.
+            if (Date.now() - ckptRefreshStartedAt < 60000) return;
             ckptRefreshStartedAt = Date.now();
             triggermodelRefresh();
-            setTimeout(waitForRefreshReady, 200);
         }
 
         // The screen the Models Manager was opened from, where its return link and Alt+M lead back.
@@ -384,44 +341,48 @@ class modelsManagerPlugin(WAN2GPPlugin):
         }
 
         function handleTabChange() {
-            const active = ismodelTabActive();
-            if (!active) {
+            const tab = activeAppTab();
+            const active = tab?.dataset.tabId === 'plugin_model_manager';
+            if (tab && !active) {
                 const root = modelRoot();
-                const tab = root.querySelector('.wangp-native-app-tabs > .tab-wrapper button[data-tab-id][aria-selected="true"]');
-                if (tab) {
-                    const appLink = root.querySelector(`#wangp-app-bar [data-app-route="${CSS.escape(tab.dataset.tabId)}"]`);
-                    ckptReturn = {target: tab.dataset.tabId, label: appLink ? appLink.getAttribute('aria-label') : tab.textContent.trim()};
-                }
+                const appLink = root.querySelector(`#wangp-app-bar [data-app-route="${CSS.escape(tab.dataset.tabId)}"]`);
+                ckptReturn = {target: tab.dataset.tabId, label: appLink ? appLink.getAttribute('aria-label') : tab.textContent.trim()};
             }
             if (active && !ckptTabWasActive) {
                 updatemodelReturnLink();
                 startmodelBuild();
             }
-            if (active) {
-                setTimeout(setupmodelFilterEnter, 280);
-            }
             ckptTabWasActive = active;
         }
 
-        function initmodelBridge() {
+        let observedTabBar = null;
+        function observeAppTabs() {
             const root = modelRoot();
-            const tabs = root.querySelectorAll('button[role="tab"]');
-            if (!tabs || tabs.length === 0) {
-                setTimeout(initmodelBridge, 400);
+            const bar = root.querySelector('.wangp-native-app-tabs > .tab-wrapper');
+            tabObserver.disconnect();
+            observedTabBar = bar;
+            if (!bar) {
+                // End the bootstrap watch as soon as Gradio mounts its tabs.
+                tabObserver.observe(root, {childList: true, subtree: true});
                 return;
             }
-            const tabObserver = new MutationObserver(handleTabChange);
-            tabObserver.observe(root, { attributes: true, subtree: true, attributeFilter: ['aria-selected'] });
+            tabObserver.observe(bar, {childList: true, subtree: true, attributes: true, attributeFilter: ['aria-selected']});
+            tabObserver.observe(bar.parentElement, {childList: true});
+            if (bar.parentElement.parentElement) tabObserver.observe(bar.parentElement.parentElement, {childList: true});
             handleTabChange();
         }
+        const tabObserver = new MutationObserver(records => {
+            if (!observedTabBar?.isConnected) observeAppTabs();
+            else if (records.some(record => observedTabBar.contains(record.target))) handleTabChange();
+        });
 
         document.addEventListener('keydown', (evt) => {
             if (!evt.altKey || evt.ctrlKey || evt.metaKey || evt.shiftKey || evt.repeat || evt.key.toLowerCase() !== 'm') return;
             evt.preventDefault();
-            window.WanGPAppBar?.navigate(ismodelTabActive() ? ckptReturn.target : 'plugin_model_manager');
+            window.WanGPAppBar?.navigate(activeAppTab()?.dataset.tabId === 'plugin_model_manager' ? ckptReturn.target : 'plugin_model_manager');
         });
 
-        initmodelBridge();
+        observeAppTabs();
         """
 
     def _show_loading(self):
@@ -599,6 +560,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
                 owners = set().union(*(self._file_usage_models[path] for path in paths))
                 for path in paths:
                     self._file_usage_models[path].update(owners)
+                    self._file_info[path]["linked_paths"] = paths
         self._rebalance_other_shared_variants(model_types)
 
         self._usage_files = {}
@@ -846,6 +808,23 @@ class modelsManagerPlugin(WAN2GPPlugin):
     def _collect_transformer_variants(
         self, model_type, model_def, default_dtype_policy
     ):
+        variants = self._transformer_variants_for_definition(model_type, model_def, default_dtype_policy)
+        # A system configuration can replace the generator without adding a model to the picker.
+        for key in config_groups.SYSTEM_CONFIG_KEYS:
+            if not model_def.get(key):
+                continue
+            group = self.get_model_recursive_prop(model_type, key, return_list=False, model_def=model_def)
+            for choice, overrides in config_groups.get_config_items(group):
+                if "URLs" not in overrides and "URLs2" not in overrides:
+                    continue
+                definition = {**model_def, **overrides}
+                for variant in self._transformer_variants_for_definition(model_type, definition, default_dtype_policy):
+                    variant["id"] = self._make_variant_id(model_type, f"{key}.{choice}", variant["label"])
+                    variant["label"] = f'{overrides.get("name") or choice} - {variant["label"]}'
+                    variants.append(variant)
+        return variants
+
+    def _transformer_variants_for_definition(self, model_type, model_def, default_dtype_policy):
         choice_lists, modules = self._collect_transformer_choice_lists(model_type, model_def)
         base_dtypes, token_dtypes, token_labels = self._collect_variant_candidates(
             choice_lists, default_dtype_policy
@@ -1119,11 +1098,11 @@ class modelsManagerPlugin(WAN2GPPlugin):
         choice_lists = []
         modules = self._expand_modules(model_type)
 
-        urls = self.get_model_recursive_prop(model_type, "URLs", return_list=True)
+        urls = self.get_model_recursive_prop(model_type, "URLs", return_list=True, model_def=model_def)
         if urls:
             choice_lists.append(urls)
         if "URLs2" in model_def:
-            urls2 = self.get_model_recursive_prop(model_type, "URLs2", return_list=True)
+            urls2 = self.get_model_recursive_prop(model_type, "URLs2", return_list=True, model_def=model_def)
             if urls2:
                 choice_lists.append(urls2)
 
@@ -1181,11 +1160,12 @@ class modelsManagerPlugin(WAN2GPPlugin):
         model_filename = ""
         is_exotic = quantization not in ("", "int8", "fp8")
         if token_match and is_exotic:
-            urls = self.get_model_recursive_prop(model_type, "URLs", return_list=True)
+            urls = self.get_model_recursive_prop(model_type, "URLs", return_list=True, model_def=model_def)
             model_filename = self._select_filename_by_token(urls, token_match)
         if not model_filename:
             model_filename = self.get_model_filename(
                 model_type=model_type,
+                model_def=model_def,
                 quantization=quantization,
                 dtype_policy=dtype_policy,
             )
@@ -1199,12 +1179,13 @@ class modelsManagerPlugin(WAN2GPPlugin):
             model_filename2 = ""
             if token_match and is_exotic:
                 urls2 = self.get_model_recursive_prop(
-                    model_type, "URLs2", return_list=True
+                    model_type, "URLs2", return_list=True, model_def=model_def
                 )
                 model_filename2 = self._select_filename_by_token(urls2, token_match)
             if not model_filename2:
                 model_filename2 = self.get_model_filename(
                     model_type=model_type,
+                    model_def=model_def,
                     quantization=quantization,
                     dtype_policy=dtype_policy,
                     submodel_no=2,
@@ -2087,6 +2068,12 @@ class modelsManagerPlugin(WAN2GPPlugin):
         missing = [variant for variant in variants if variant.get("type") == "missing"]
         return non_missing + missing
 
+    def _variant_owners(self, path):
+        linked_paths = self._file_info[path].get("linked_paths")
+        if not linked_paths:
+            return self._file_usage[path]
+        return set().union(*(self._file_usage.get(link, ()) for link in linked_paths))
+
     def _register_node(
         self,
         node_id,
@@ -2103,9 +2090,13 @@ class modelsManagerPlugin(WAN2GPPlugin):
         missing_files.difference_update(files_set)
         missing_files = {path for path in missing_files if path and not os.path.isfile(path)}
         shared_files = {path for path in files_set if len(self._file_usage_models[path]) > 1}
-        unique_files = files_set - shared_files
         # Files shared only among siblings are still safe to remove with the whole branch.
         exclusive_files = {path for path in files_set if self._file_usage_models[path].issubset(model_set)}
+        if node_id in self._usage_files:
+            # A single variant must also preserve files used by other variants of this model.
+            shared_files.update(path for path in files_set if self._variant_owners(path) != {node_id})
+            exclusive_files.difference_update(shared_files)
+        unique_files = files_set - shared_files
         unique_size = self._sum_sizes(unique_files)
         shared_size = self._sum_sizes(shared_files)
         self._node_map[node_id] = {
@@ -2214,7 +2205,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             return label
         return model_type
 
-    def _shared_model_labels(self, path, exclude_models=None):
+    def _shared_model_labels(self, path, exclude_models=None, node_id=None):
         if exclude_models is None:
             exclude_models = set()
         labels = set()
@@ -2222,6 +2213,11 @@ class modelsManagerPlugin(WAN2GPPlugin):
             if model_type in exclude_models:
                 continue
             labels.add(self._get_model_shared_label(model_type))
+        if node_id in self._variant_to_model:
+            model_type = self._variant_to_model[node_id]
+            for other_id in self._variant_owners(path):
+                if other_id != node_id and self._variant_to_model[other_id] == model_type:
+                    labels.add(self._node_map[other_id]["label"])
         return sorted(labels, key=lambda value: value.lower())
 
     @staticmethod
@@ -2571,7 +2567,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
 
         shared_info = {}
         for path in shared_set:
-            shared_labels = self._shared_model_labels(path, exclude_models=exclude_models)
+            shared_labels = self._shared_model_labels(path, exclude_models=exclude_models, node_id=node_id)
             if not shared_labels:
                 shared_labels = ["Shared with another model"]
             shared_info[path] = shared_labels

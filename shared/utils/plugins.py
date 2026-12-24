@@ -1,3 +1,5 @@
+import ast
+import copy
 import functools
 import glob
 import os
@@ -6,7 +8,7 @@ import importlib
 import inspect
 import re
 import datetime
-from typing import Dict, Any, Optional, List, Union, Set
+from typing import Callable, Dict, Any, Optional, List, Union, Set
 from dataclasses import dataclass, field, replace
 import gradio as gr
 import traceback
@@ -16,8 +18,10 @@ import shutil
 import stat
 import json
 from shared.utils.config_store import config_lock, write_config
+from shared.utils.files_locator import is_safe_filename
 import requests
 from tqdm import tqdm
+from shared.extra_settings import _CUSTOM_SETTINGS_MAX as CUSTOM_SETTINGS_MAX
 from shared.utils.bundled_apps import migrate_featured_apps
 from shared.utils.wgp_config_migration import INSTALLED_REMOTE_PLUGINS_KEY, migrate_bundled_plugin_ids
 media_gen_label = "Media Generator"
@@ -26,6 +30,7 @@ COMMUNITY_PLUGINS_URL = "https://github.com/deepbeepmeep/Wan2GP/raw/refs/heads/m
 PLUGIN_CATALOG_FILENAME = "plugins.json"
 PLUGIN_LOCAL_CATALOG_FILENAME = "plugins_local.json"
 PLUGIN_METADATA_FILENAME = "plugin_info.json"
+GIT_NO_PROMPT = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}  # a removed or private repository fails instead of asking for a GitHub sign-in
 PLUGIN_TYPE_CHOICES = ("app", "extension", "processor", "model")
 PLUGIN_SPATIAL_UPSAMPLER_HANDLERS_KEY = "spatial_upsampler_handlers"
 PLUGIN_TEMPORAL_UPSAMPLER_HANDLERS_KEY = "temporal_upsampler_handlers"
@@ -148,6 +153,17 @@ def plugin_navigation(plugin_id, plugin, config=None):
     return PluginNavigation(plugin_id, f"plugin_{tab_id}", path, plugin.fullscreen, config, plugin.name)
 
 
+@dataclass(frozen=True)
+class WorkspaceProvider:
+    label: str
+    owns_folder: Callable
+    prepare_delete: Callable
+    legacy_title: Optional[Callable] = None
+    icon: Optional[str] = None
+    plugin_icon: Optional[str] = None
+
+
+_ACTIVE_WORKSPACE_PROVIDERS: Dict[str, WorkspaceProvider] = {}
 _ACTIVE_DEEPY_PRIME_TOOLS: Dict[str, PluginDeepyTool] = {}
 _ACTIVE_DEEPY_ZERO_TOOLS: Dict[str, PluginDeepyTool] = {}
 _ACTIVE_DEEPY_TOOLBOXES: Dict[str, PluginDeepyToolbox] = {}
@@ -157,6 +173,10 @@ _ACTIVE_DEEPY_SKILLS: Dict[str, PluginDeepySkill] = {}
 _BUILTIN_SKILLS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deepy", "skills")
 _WEB_APP_PATH_RE = re.compile(r"^/[a-z][a-z0-9_-]*$")
 _RESERVED_WEB_APP_PATHS = {"/apps", "/plugins", "/auth", "/deepy", "/deepy_api", "/gradio_api", "/file", "/assets", "/config", "/queue", "/upload", "/static", "/theme", "/login", "/logout", "/mcp"}
+
+
+def get_workspace_providers() -> Dict[str, WorkspaceProvider]:
+    return dict(_ACTIVE_WORKSPACE_PROVIDERS)
 
 
 def get_deepy_prime_plugin_tools() -> tuple[PluginDeepyTool, ...]:
@@ -172,6 +192,7 @@ def get_deepy_plugin_toolboxes() -> Dict[str, PluginDeepyToolbox]:
 
 
 def _reset_deepy_plugin_tools() -> None:
+    _ACTIVE_WORKSPACE_PROVIDERS.clear()
     _ACTIVE_DEEPY_PRIME_TOOLS.clear()
     _ACTIVE_DEEPY_ZERO_TOOLS.clear()
     _ACTIVE_DEEPY_TOOLBOXES.clear()
@@ -409,6 +430,7 @@ SYSTEM_PLUGINS = [
     "about",
 ]
 BUNDLED_PLUGINS = {
+    "soulmancer",
     "downloads",
     "media_flow",
     "models_manager",
@@ -440,6 +462,9 @@ class PluginModelExtension:
     profiles_root: str
 
 class WAN2GPPlugin:
+    deepy_workspace_icon: str | None = None
+    deepy_chat_name: str | None = None
+
     def __init__(self):
         self.tabs: Dict[str, PluginTab] = {}
         self.name = self.__class__.__name__
@@ -455,10 +480,12 @@ class WAN2GPPlugin:
         self.tab_ids: List[str] = []
         self._set_wgp_global_func = None
         self._custom_js_snippets: List[str] = []
+        self._workspace_providers: Dict[str, WorkspaceProvider] = {}
         self._deepy_prime_tools: List[PluginDeepyTool] = []
         self._deepy_zero_tools: List[PluginDeepyTool] = []
         self._deepy_toolbox: PluginDeepyToolbox | None = None
         self._web_apps: List[PluginWebApp] = []
+        self._custom_settings: List[tuple[List[str], List[Dict[str, Any]]]] = []
         self.app_url = ""
         self.app_tab = ""
         self.fullscreen = False
@@ -501,7 +528,7 @@ class WAN2GPPlugin:
     def deepy(self):
         """Deepy jobs for this plugin: list gallery media and run requests in their own session (WanGP web UI only)."""
         from shared.deepy.plugin_jobs import DeepyClient
-        return DeepyClient(self.name)
+        return DeepyClient(self.name, workspace_icon=self.deepy_workspace_icon, chat_name=self.deepy_chat_name)
 
     def sync_form(self, name, components, **kwargs):
         """Register a plugin form; request the shared 'state' component in setup_ui."""
@@ -524,6 +551,18 @@ class WAN2GPPlugin:
         if hook_name not in self._data_hooks:
             self._data_hooks[hook_name] = []
         self._data_hooks[hook_name].append(callback)
+
+    def register_custom_settings(self, model_types: str | List[str], definitions: List[Dict[str, Any]]) -> None:
+        """Add custom settings to existing models, in a model def's custom_settings syntax (id, label, name, type, default, ...): the form shows
+        them with the model's own, and generation tasks (the form's, Deepy's, the API's and agents') carry their values in custom_settings
+        under each id. model_types: model types, or architectures to cover every model built on them. Call it in setup_ui."""
+        model_types = [model_types] if isinstance(model_types, str) else list(model_types)
+        definitions = [dict(definition) for definition in definitions]
+        if not model_types or not all(isinstance(model_type, str) and model_type for model_type in model_types):
+            raise ValueError("register_custom_settings needs the model types or architectures the settings belong to.")
+        if not all(isinstance(definition.get("id"), str) and definition["id"].strip() for definition in definitions):
+            raise ValueError("Each custom setting needs an 'id'.")
+        self._custom_settings.append((model_types, definitions))
 
     def add_custom_js(self, js_code: str) -> None:
         if isinstance(js_code, str) and js_code.strip():
@@ -565,6 +604,20 @@ class WAN2GPPlugin:
             raise ValueError(f"Deepy tool '{definition.name}' is already registered by this plugin.")
         definitions.append(definition)
         return definition.function
+
+    def register_workspace_provider(self, owns_folder, prepare_delete, *, group="default", label=None, legacy_title=None, icon=None):
+        """Register a manager filter. prepare_delete(Path) returns (warning, stable target ids, delete callback)."""
+        if not re.fullmatch(r"[a-z0-9_-]+", group) or group in self._workspace_providers:
+            raise ValueError("Choose a unique workspace group for this plugin.")
+        if not callable(owns_folder) or not callable(prepare_delete):
+            raise ValueError("A workspace provider needs folder ownership and deletion callbacks.")
+        if legacy_title is not None and not callable(legacy_title):
+            raise ValueError("The legacy workspace title callback must be callable.")
+        if icon is not None:
+            from shared.utils.workspaces import validate_workspace_icon
+            validate_workspace_icon(icon)
+        self._workspace_providers[group] = WorkspaceProvider(label or self.name, owns_folder, prepare_delete, legacy_title,
+                                                            icon=icon, plugin_icon=self.deepy_workspace_icon)
 
     def register_deepy_prime_tool(self, function: callable, *, name: str | None = None, display_name: str | None = None, description: str | None = None, pause_runtime: bool = True, pause_reason: str = "tool", requires_file_system: bool = False) -> callable:
         """Expose a typed Python callable to Deepy Prime as an in-process MCP tool."""
@@ -656,6 +709,7 @@ class PluginManager:
         if self.plugins_dir not in sys.path:
             sys.path.insert(0, self.plugins_dir)
         self.data_hooks: Dict[str, List[callable]] = {}
+        self._custom_settings_warned: Set[tuple[str, str]] = set()
         self.restricted_globals: Set[str] = set()
         self.custom_js_snippets: List[str] = []
         self.repo_root = os.path.abspath(os.getcwd())
@@ -769,14 +823,23 @@ class PluginManager:
         except Exception:
             return False
 
+    def _plugin_action_dir(self, plugin_id: str) -> Optional[str]:
+        """Only manage a named child of the plugins folder, never a link or junction."""
+        if not is_safe_filename(plugin_id) or plugin_id != plugin_id.strip():
+            return None
+        target = os.path.join(self.plugins_dir, plugin_id)
+        if os.path.realpath(target) != os.path.join(os.path.realpath(self.plugins_dir), plugin_id):
+            return None
+        return target
+
     def cleanup_pending_deletions(self) -> None:
         pending = self._get_pending_deletions()
         if not pending:
             return
         remaining = []
         for plugin_id in pending:
-            plugin_dir = os.path.join(self.plugins_dir, plugin_id)
-            if not os.path.isdir(plugin_dir):
+            plugin_dir = self._plugin_action_dir(plugin_id)
+            if not plugin_dir or plugin_id in SYSTEM_PLUGINS or plugin_id in BUNDLED_PLUGINS or not os.path.isdir(plugin_dir):
                 continue
             if self._is_cleanup_candidate(plugin_dir):
                 try:
@@ -848,8 +911,42 @@ class PluginManager:
         except Exception as e:
             print(f"[PluginManager] Failed to write JSON to {path}: {e}")
 
-    def _load_plugin_metadata(self, plugin_path: str) -> Optional[Dict[str, Any]]:
-        metadata_path = os.path.join(plugin_path, PLUGIN_METADATA_FILENAME)
+    @staticmethod
+    def _legacy_plugin_fields(path):
+        """Read literal declarations in a disabled plugin without importing it or running its constructor."""
+        try:
+            with open(path, "rb") as source:
+                tree = ast.parse(source.read(), filename=path)
+        except (OSError, SyntaxError, ValueError) as error:
+            tqdm.write(f"[PluginManager] Could not read {path}: {error}")
+            return {}
+        fields = {}
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            if not any(getattr(base, "id", None) == "WAN2GPPlugin" or getattr(base, "attr", None) == "WAN2GPPlugin" for base in cls.bases):
+                continue
+            init = next((node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"), None)
+            if init is None:
+                break
+            for stmt in init.body:
+                if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+                    continue
+                target = stmt.targets[0]
+                if not isinstance(target, ast.Attribute) or not isinstance(target.value, ast.Name) or target.value.id != "self":
+                    continue
+                key = target.attr
+                if key in ("name", "description", "version", "type") and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    fields[key] = stmt.value.value
+                elif key == "type" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    fields[key] = [item.value for item in stmt.value.elts if isinstance(item, ast.Constant) and isinstance(item.value, str)]
+                elif key == "uninstallable" and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
+                    fields[key] = stmt.value.value
+            break
+        return fields
+
+    def _load_plugin_metadata(self, plugin_path: str, *, legacy=False) -> Optional[Dict[str, Any]]:
+        metadata_path = os.path.join(plugin_path, "plugin.py" if legacy else PLUGIN_METADATA_FILENAME)
         try:
             mtime_ns = os.stat(metadata_path).st_mtime_ns
         except FileNotFoundError:
@@ -860,16 +957,17 @@ class PluginManager:
         cached = self._plugin_metadata_cache.get(metadata_path)
         if cached is not None and cached[0] == mtime_ns:
             return dict(cached[1]) if cached[1] is not None else None
-        payload = self._load_json_file(metadata_path)
-        if not isinstance(payload, dict):
-            self._plugin_metadata_cache[metadata_path] = (mtime_ns, None)
-            return None
-        metadata = self._normalize_plugin_metadata(payload)
-        self._plugin_metadata_cache[metadata_path] = (mtime_ns, dict(metadata))
-        return dict(metadata)
+        if legacy:
+            metadata = self._legacy_plugin_fields(metadata_path) if mtime_ns is not None else None
+        else:
+            payload = self._load_json_file(metadata_path)
+            metadata = self._normalize_plugin_metadata(payload) if isinstance(payload, dict) else None
+        self._plugin_metadata_cache[metadata_path] = (mtime_ns, metadata)
+        return dict(metadata) if metadata is not None else None
 
     def _invalidate_plugin_metadata_cache(self, plugin_path: str) -> None:
         self._plugin_metadata_cache.pop(os.path.join(plugin_path, PLUGIN_METADATA_FILENAME), None)
+        self._plugin_metadata_cache.pop(os.path.join(plugin_path, "plugin.py"), None)
 
     def _normalize_discovery_metadata(self, metadata):
         if "app_url" in metadata:
@@ -1413,9 +1511,11 @@ class PluginManager:
 
     def get_plugins_info(self) -> List[Dict[str, Any]]:
         plugins_info = []
+        merged_catalog = self.get_merged_catalog_entries(use_remote=False)
         for dir_name in self.discover_plugins():
             plugin_path = os.path.join(self.plugins_dir, dir_name)
             is_system = dir_name in SYSTEM_PLUGINS
+            catalog_entry = merged_catalog.get(dir_name) if not is_system else None
             info = {
                 'id': dir_name,
                 'name': dir_name,
@@ -1431,6 +1531,14 @@ class PluginManager:
                 'uninstallable': True,
             }
             metadata = self._load_plugin_metadata(plugin_path)
+            if not metadata:
+                plugin = self.plugins.get(dir_name)
+                if plugin is not None:
+                    metadata = {key: value for key, value in vars(plugin).items() if key in ("name", "version", "description", "type", "uninstallable")}
+                else:
+                    metadata = self._load_plugin_metadata(plugin_path, legacy=True) or {}
+            if catalog_entry:
+                metadata = self._merge_entry_fields(metadata, self._extract_catalog_metadata(catalog_entry))
             if metadata:
                 info['name'] = metadata.get('name', info['name'])
                 info['version'] = metadata.get('version', info['version'])
@@ -1442,29 +1550,10 @@ class PluginManager:
                 info['wan2gp_version'] = metadata.get('wan2gp_version', info['wan2gp_version'])
                 info['uninstallable'] = bool(metadata.get('uninstallable', info['uninstallable']))
                 info.update({key: metadata[key] for key in ('important', 'info_card', 'app_url', 'app_tab', 'fullscreen') if key in metadata})
-            else:
-                try:
-                    module = importlib.import_module(f"{dir_name}.plugin")
-                    for name, obj in inspect.getmembers(module, inspect.isclass):
-                        if issubclass(obj, WAN2GPPlugin) and obj != WAN2GPPlugin:
-                            instance = obj()
-                            info['name'] = instance.name
-                            info['version'] = instance.version
-                            info['description'] = instance.description
-                            info['type'] = normalize_plugin_types(getattr(instance, 'type', info['type']))
-                            info['uninstallable'] = bool(getattr(instance, 'uninstallable', True))
-                            break
-                except Exception as e:
-                    print(f"Could not load metadata for plugin {dir_name}: {e}")
             if is_system:
                 info['uninstallable'] = False
             if info['id'] in BUNDLED_PLUGINS:
                 info['uninstallable'] = False
-            if not is_system:
-                merged_catalog = self.get_merged_catalog_entries(use_remote=False)
-                catalog_entry = merged_catalog.get(info.get("id", ""))
-                if catalog_entry:
-                    info = self._merge_entry_fields(info, self._extract_catalog_metadata(catalog_entry))
             plugins_info.append(info)
         
         plugins_info.sort(key=lambda p: (not p['system'], p['name']))
@@ -1493,13 +1582,15 @@ class PluginManager:
     def uninstall_plugin(self, plugin_id: str):
         if not plugin_id:
             return "[Error] No plugin selected for uninstallation."
-        
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
+
         if plugin_id in SYSTEM_PLUGINS:
             return f"[Error] Cannot uninstall system plugin '{plugin_id}'."
         if not self._is_plugin_uninstallable(plugin_id):
             return f"[Error] Cannot uninstall protected plugin '{plugin_id}'."
 
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
         if not os.path.isdir(target_dir):
             return f"[Error] Plugin '{plugin_id}' directory not found."
         self._add_pending_deletion(plugin_id)
@@ -1514,8 +1605,9 @@ class PluginManager:
     def update_plugin(self, plugin_id: str, progress=None):
         if not plugin_id:
             return "[Error] No plugin selected for update."
-            
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
         if not os.path.isdir(os.path.join(target_dir, '.git')):
             return f"[Error] '{plugin_id}' is not a git repository and cannot be updated automatically."
 
@@ -1527,6 +1619,7 @@ class PluginManager:
             origin = repo.remotes.origin
             
             if progress is not None: progress(0.2, desc=f"Fetching updates for '{plugin_id}'...")
+            repo.git.update_environment(**GIT_NO_PROMPT)
             origin.fetch()
 
             local_commit = repo.head.commit
@@ -1568,8 +1661,9 @@ class PluginManager:
     def reinstall_plugin(self, plugin_id: str, progress=None):
         if not plugin_id:
             return "[Error] No plugin selected for reinstallation."
-
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
         if not os.path.isdir(target_dir):
             return f"[Error] Plugin '{plugin_id}' not found."
 
@@ -1580,10 +1674,11 @@ class PluginManager:
         return f"[Error] Reinstallation failed from local folder: {install_msg}"
 
     def install_local_plugin(self, plugin_id: str, progress=None):
-        plugin_id = str(plugin_id or "").strip()
         if not plugin_id:
             return "[Error] No plugin selected for installation."
-        target_dir = os.path.join(self.plugins_dir, plugin_id)
+        target_dir = self._plugin_action_dir(plugin_id)
+        if not target_dir:
+            return "[Error] Invalid plugin folder."
         if not os.path.isdir(target_dir):
             return f"[Error] Plugin '{plugin_id}' directory not found."
         try:
@@ -1640,15 +1735,15 @@ class PluginManager:
 
         try:
             repo_name = plugin_id_from_url(cleaned_url)
-            if not repo_name:
+            target_dir = self._plugin_action_dir(repo_name)
+            if not target_dir:
                 return "[Error] Invalid URL."
-            target_dir = os.path.join(self.plugins_dir, repo_name)
 
             if os.path.exists(target_dir):
                 return f"[Warning] Plugin '{repo_name}' already exists. Please remove it manually to reinstall."
 
             if progress is not None: progress(0.1, desc=f"Cloning '{repo_name}'...")
-            git.Repo.clone_from(cleaned_url, target_dir)
+            git.Repo.clone_from(cleaned_url, target_dir, env=GIT_NO_PROMPT)
 
             return self._finalize_local_plugin_install(repo_name, target_dir, progress=progress, remove_invalid=True, source_url=cleaned_url)
 
@@ -1657,7 +1752,7 @@ class PluginManager:
             stderr = (e.stderr or str(e)).strip()
             lowered = stderr.lower()
             if any(token in lowered for token in ("not found", "repository", "fatal", "could not read from remote")):
-                return "[Error] Invalid URL."
+                return f"[Error] Could not download {cleaned_url}: the repository does not exist or is private."
             return f"[Error] Git clone failed: {stderr}"
         except Exception as e:
             traceback.print_exc()
@@ -1731,6 +1826,8 @@ class PluginManager:
             _ACTIVE_WEB_APPS[web_app.path] = replace(web_app, plugin_id=plugin_id, name=plugin.name)
         if navigation:
             _ACTIVE_APP_NAVIGATION[plugin_id] = navigation
+        for group, provider in plugin._workspace_providers.items():
+            _ACTIVE_WORKSPACE_PROVIDERS[f"{plugin_id}:{group}"] = provider
         toolbox = plugin._deepy_toolbox
         if toolbox is None:
             return
@@ -1828,6 +1925,23 @@ class PluginManager:
             return
         self._dispatch_plugin_event("on_model_change", state, model_type)
 
+    def add_custom_settings(self, model_type: str, base_model_type: str, model_def: Dict[str, Any]) -> None:
+        """Append to a model def the custom settings that plugins registered for its model type or architecture."""
+        for plugin_id, plugin in self.plugins.items():
+            for model_types, definitions in plugin._custom_settings:
+                if model_type not in model_types and base_model_type not in model_types:
+                    continue
+                current = [setting for setting in model_def.get("custom_settings") or [] if isinstance(setting, dict)]
+                declared = {setting.get("id") for setting in current}
+                added = [copy.deepcopy(definition) for definition in definitions if definition["id"] not in declared]
+                if not added:
+                    continue
+                model_def["custom_settings"] = current + added  # a new list: model defs of one family may share theirs
+                dropped = [definition["id"] for definition in model_def["custom_settings"][CUSTOM_SETTINGS_MAX:] if definition in added]
+                if dropped and (plugin_id, model_type) not in self._custom_settings_warned:
+                    self._custom_settings_warned.add((plugin_id, model_type))
+                    print(f"[PluginManager] {plugin.name}: {model_type} already has custom settings, so {', '.join(dropped)} exceed{'s' if len(dropped) == 1 else ''} the {CUSTOM_SETTINGS_MAX} a model can hold and {'is' if len(dropped) == 1 else 'are'} ignored.")
+
     def get_custom_js(self) -> str:
         if not self.custom_js_snippets:
             return ""
@@ -1843,6 +1957,10 @@ class PluginManager:
                         setattr(plugin, global_name, None)
                     elif global_name in global_references:
                         setattr(plugin, global_name, global_references[global_name])
+                # Update any saved workspace paths before the gallery opens its catalog.
+                migrate = getattr(plugin, "migrate_app_data", None)
+                if callable(migrate):
+                    migrate()
             except Exception as e:
                 print(f"  [!] ERROR injecting globals for {plugin_id}: {str(e)}")
 
@@ -1967,6 +2085,8 @@ class WAN2GPApplication:
 
         self.plugin_manager.load_plugins_from_directory(self.enabled_plugins, safe_mode=safe_mode, files_locator=wgp_globals.get("fl"))
         self.plugin_manager.inject_globals(wgp_globals)
+        for model_type, model_def in wgp_globals["models_def"].items():
+            self.plugin_manager.add_custom_settings(model_type, model_def.get("architecture") or wgp_globals["get_base_model_type"](model_type), model_def)
 
     def setup_ui_tabs(self, main_tabs_component: gr.Tabs, state_component: gr.State, set_save_form_event):
         from shared.gradio.app_bar import AppBar

@@ -13,6 +13,8 @@ from . import production as model
 
 VIDEO_TASKS = ("gen_video", "gen_video_with_speech", "gen_video_with_refs")
 EDIT_TASKS = ("swap_video", "edit_video")  # they change a remake's source video: never offered for a shot made from nothing
+STAGED_TASK = "gen_video_from_mockup"  # a shot staged in 3D (stage_3d): its model follows the shot's mock-up clip, which gives the camera, the positions, the timing and the cuts
+MOVING_TASKS = (*VIDEO_TASKS, STAGED_TASK)  # every task that makes a moving shot from nothing
 DRAWN ="draw_svg"  # the template of a shot the director draws (a card, a diagram, a map) and records with record_take
 SHOT_RANGE_MARGIN_S = 0.5  # a model's lengths come in steps: the nearest one to the user's range is not outside it
 LIP_SYNC_WORDS = re.compile(r"\s+with natural lip[- ]movements?(?:\s+synchronized)?", re.I)  # for a face that follows a recording
@@ -22,6 +24,9 @@ LANGUAGE_NAMES = {"ar": "Arabic", "de": "German", "en": "English", "es": "Spanis
 RULE = ("Shots that show a cast member take that member's pictures as reference images (a template whose inputs include references), "
         "not as image_start: a start image becomes the shot's first frame, so its framing, aspect and setting leak into the shot. "
         "Lip-synced shots also need a template that takes the song slice as driving audio.")
+STAGED_RULE = ("The user chose a 3D screenplay (the brief's screenplay_3d): every moving shot is staged in 3D before it is filmed, as the method's 3D screenplay section says. "
+               "stage_3d gives a staged shot its template (staged_shots), prompt, references and length: write none of them. A shot on its part of the song, or that follows audio of "
+               "its own, is not staged and keeps the templates above.")
 PROMPT_RULES_NOTE = ("user_prompt_rules are the user's own rules for the prompts written with these templates: follow them in every prompt you write for one "
                      "(shots, pictures, songs, voices). What the user asks in the chat comes first.")
 # The kinds of shots and media the user picks a template for, one per Deepy category in the order of Deepy's settings: the advice key,
@@ -29,14 +34,16 @@ PROMPT_RULES_NOTE = ("user_prompt_rules are the user's own rules for the prompts
 ROLES = (
     {"id": "images", "task": "gen_image", "hint": "Stills, illustrated pages and backgrounds"},
     {"id": "image_edits", "task": "edit_image", "hint": "The cast's reference pictures and looks, made from their photos"},
-    # Its own Auto: a model trained on character swaps (6/6 frames swapped with the sheet's build where Qwen 2.1 Turbo, Deepy's default editor, did 2/6: specs).
+    # Its own Auto, not Deepy's image editor: H3-Image keeps poses and expressions and handles several people with someone staying
+    # (12 draws of two remakes: 8 clean against Klein's 9, Viggle Image Swap's 2 and Qwen 2.1 Turbo's swaps that left people unchanged: specs).
     {"id": "frame_painter", "task": "edit_image", "label": "Frame Painter", "hint": "A remake's frames where people are replaced by the cast, painted before the video",
-     "auto_template": "edit_image/Qwen Image 2.1 Viggle Image Swap 6 Steps"},
+     "auto_template": "edit_image/H3-Image Pruned 6 Steps"},
     {"id": "shots_without_cast", "task": "gen_video", "hint": "Shots without the cast: landscapes, objects, crowds, inserts"},
     {"id": "cast_shots_lip_synced", "task": "gen_video_with_speech", "hint": "Shots where someone sings or speaks, lip-synced to the song or to their line"},
     {"id": "cast_shots", "task": "gen_video_with_refs", "hint": "Shots with the cast, keeping each person's face, hair and outfit from their pictures"},
     {"id": "people_edits", "task": "swap_video", "hint": "A remake's shots where people or characters are replaced"},
     {"id": "scene_edits", "task": "edit_video", "hint": "A remake's shots where objects, the setting, weather or light change"},
+    {"id": "staged_shots", "task": STAGED_TASK, "hint": "Shots staged in 3D first (the brief's 3D screenplay), filmed following their mock-up"},
     {"id": "music", "task": "gen_song", "hint": "The songs and scores the showrunner composes"},
     {"id": "voices", "task": "gen_speech_from_description", "hint": "Each speaker's voice, made once from the voice described on their cast card"},
     {"id": "cloned_voices", "task": "gen_speech_from_sample", "hint": "Every spoken line (dialogue, narration), in its speaker's voice"},
@@ -104,9 +111,16 @@ def choices(doc: dict[str, Any], catalog: list[dict[str, Any]], rules: dict[str,
     auto, picks, rules = automatic(catalog), chosen(doc, catalog), rules or {}
     return [{**role, "label": role.get("label") or next(entry["category"] for entry in catalog if _fits(role["id"], entry)), "auto": auto.get(role["id"]), "value": picks.get(role["id"]),
              "choices": [{"value": entry_name(entry), "label": entry.get("label") or entry["name"], "refs": entry.get("refs", False), "audio": entry.get("audio", False), "speaks": speaks_its_lines(entry),
-                          "rules": rules.get(entry_name(entry), "")}
+                          "rules": rules.get(entry_name(entry), ""), "frames": entry.get("frames", ""), **_window_seconds(entry)}
                          for entry in catalog if _fits(role["id"], entry)]}
             for role in ROLES if any(_fits(role["id"], entry) for entry in catalog)]
+
+
+def _window_seconds(entry: dict[str, Any]) -> dict[str, float]:
+    """The longest window of a template's model and the overlap a continuation shares, in seconds: the page offers to split a shot whose end picture lies past it."""
+    largest = entry.get("window_max") or entry.get("longest_frames")
+    fps = (entry.get("take_frames") or [0, 1, 0])[2]
+    return {"window_s": round(largest / fps, 3), "overlap_s": round((entry.get("overlap") or 0) / fps, 3)} if largest and fps and "E" in entry.get("frames", "") else {}
 
 
 def pick(picks: dict[str, str], catalog: list[dict[str, Any]], role: str, template: str | None) -> dict[str, str]:
@@ -126,7 +140,7 @@ def choose(doc: dict[str, Any], catalog: list[dict[str, Any]], role: str, templa
     picks = pick(doc["brief"].get("templates") or {}, catalog, role, template)
     ops = [{"op": "brief", "fields": {"templates": picks}}]
     after = effective({**doc, "brief": {**doc["brief"], "templates": picks}}, catalog).get(role)
-    if role in ("cast_shots", "cast_shots_lip_synced", "shots_without_cast") and before and after and after != before:
+    if role in ("cast_shots", "cast_shots_lip_synced", "shots_without_cast", "staged_shots") and before and after and after != before:
         previous = resolve(catalog, before)
         ops += [{"op": "update_shot", "shot": shot["id"], "fields": {"generation": {"template": after}}} for shot in doc["shots"]
                 if not shot.get("locked") and resolve(catalog, shot["generation"].get("template")) is previous]
@@ -138,9 +152,24 @@ def speaks_its_lines(entry: dict[str, Any] | None) -> bool:
     return bool(entry and entry.get("spoken_line") and not entry["audio"])
 
 
+def own_audio(shot: dict[str, Any]) -> bool:
+    """The shot follows audio of the user's: its own audio_guide (Use my audio), or their recording of a line said by someone it shows. Never a shot staged in 3D:
+    its audio is its cast's voices, which its model only takes as references."""
+    return not shot.get("staged") and bool((shot["generation"].get("settings") or {}).get("audio_guide") and not shot.get("audio_slice")
+                                           or any(line.get("own") and line.get("audio") and line.get("speaker") in (shot.get("cast") or []) for line in shot.get("dialogue") or []))
+
+
+def stageable(doc: dict[str, Any], shot: dict[str, Any], catalog: list[dict[str, Any]]) -> bool:
+    """The brief's 3D screenplay holds for this shot: a moving shot with no audio of its own to follow (its part of the song, the user's audio), while a template films a mock-up."""
+    entry = resolve(catalog, shot["generation"].get("template"))
+    return bool(doc["brief"].get("screenplay_3d")) and doc["brief"].get("kind") not in ("story", "remake") and entry is not None and entry["task"] in MOVING_TASKS \
+        and not shot.get("audio_slice") and not own_audio(shot) and any(item["task"] == STAGED_TASK for item in catalog)
+
+
 def model_speaks(doc: dict[str, Any], shot: dict[str, Any], entry: dict[str, Any] | None) -> bool:
-    """The user's Voices choice holds for this shot: its own model says its lines, and nothing is recorded. A cut on the song has lyrics, and a shot given its own audio follows it."""
-    return bool(doc["brief"].get("voices_from_model")) and speaks_its_lines(entry) and not cut_on_the_song(doc) and not shot.get("audio_slice") and not (shot["generation"].get("settings") or {}).get("audio_guide")
+    """The user's Voices choice holds for this shot: its own model says its lines, and nothing is recorded. A cut on the song has lyrics, and a shot given audio of its own
+    (an audio_guide, or the user's recording of a line) follows it. The model of a shot staged in 3D always says its lines: its staging wrote them into its prompt."""
+    return bool(shot.get("staged")) or bool(doc["brief"].get("voices_from_model")) and speaks_its_lines(entry) and not cut_on_the_song(doc) and not shot.get("audio_slice") and not own_audio(shot)
 
 
 def voicing_template(doc: dict[str, Any], catalog: list[dict[str, Any]], shown: bool) -> str | None:
@@ -246,7 +275,7 @@ def whole_take(doc: dict[str, Any], catalog: list[dict[str, Any]], shot: dict[st
     would lose the end of its action. A speaking shot ends after its line (the model fills what follows with invented words), the song decides the cuts of a music video
     (its bars and lines are often shorter, and a lip-synced shot only loses the silence after its slice), and what the user set stays."""
     entry = resolve(catalog, shot["generation"].get("template"))
-    if entry is None or entry["task"] not in VIDEO_TASKS or shot.get("locked") or shot.get("updated_by") == "user" or cut_on_the_song(doc) or shot.get("audio_slice"):
+    if entry is None or entry["task"] not in VIDEO_TASKS or shot.get("locked") or shot.get("updated_by") == "user" or cut_on_the_song(doc) or shot.get("audio_slice") or own_audio(shot):
         return 0.0
     speaks = entry["audio"] or entry["soundtrack"] and any(line.get("speaker") in (shot.get("cast") or []) for line in shot.get("dialogue") or [])
     if speaks and shot.get("dialogue") and not shot.get("audio_slice") and not model_speaks(doc, shot, entry):
@@ -257,6 +286,22 @@ def whole_take(doc: dict[str, Any], catalog: list[dict[str, Any]], shot: dict[st
     planned = float(shot.get("duration_s") or 0.0)
     length = _seconds(first + max(0, round((planned * fps - first) / step)) * step, fps)
     return length if abs(length - planned) > 0.01 else 0.0
+
+
+def soundtrack_choice(model_def: dict[str, Any]) -> str:
+    """A model's audio choice that keeps an audio_guide as the soundtrack its picture follows: the one with S (H3, LTX-2), else A where the input
+    audio is the output's (Viggle); "" when it has none."""
+    choices = (model_def.get("audio_prompt_type_sources") or {}).get("selection") or []
+    return next((choice for choice in choices if "A" in choice and "S" in choice), "") or ("A" if model_def.get("output_audio_is_input_audio") and "A" in choices else "")
+
+
+def soundtrack_letters(shot: dict[str, Any], entry: dict[str, Any] | None, settings: dict[str, Any]) -> str:
+    """The audio choice a shot's settings take from its model, "" to keep theirs: the one that keeps the driving audio as the soundtrack,
+    always on a shot driven by the song or by audio of the user's (whatever a template or the director chose, its lips must follow the sound the
+    cut plays: a template's audio references would take it for a voice to imitate), and on a reference template given audio with no audio choice."""
+    if entry is None or not entry["soundtrack"] or not settings.get("audio_guide"):
+        return ""
+    return entry["soundtrack"] if shot.get("audio_slice") or own_audio(shot) or not entry["audio"] and not settings.get("audio_prompt_type") else ""
 
 
 def shot_entry(doc: dict[str, Any], shot: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -296,6 +341,10 @@ def advice(doc: dict[str, Any], catalog: list[dict[str, Any]], any_length: bool 
         result = {"rule": "Each shot takes the template of what changes in it: people_edits for people or characters, scene_edits for objects, setting, weather or light. Read its input guidance with wangp_templates first. "
                           "paint_frame paints a frame whose people are replaced with frame_painter, any other frame and the character sheets with image_edits.",
                   **{role: picks[role] for role in ("people_edits", "scene_edits", "frame_painter", "image_edits") if role in picks}}
+    if doc["brief"].get("screenplay_3d") and doc["brief"].get("kind") not in ("story", "remake") and "staged_shots" in picks:
+        staged = resolve(catalog, picks["staged_shots"])
+        lengths = [round(staged["mockup_guide"][key] / staged["take_frames"][2], 1) for key in ("min_frames", "max_frames")]
+        result.update(staged_shots=picks["staged_shots"], screenplay_3d=f"{STAGED_RULE} A staged shot lasts {lengths[0]:g} to {lengths[1]:g} s: a shorter one is lengthened, a longer one refused.")
     if user:
         result["user_choices"] = user
         result["user_rule"] = "user_choices are the user's picks for these kinds of shots and media: use them, never another template for the same kind."
@@ -336,7 +385,7 @@ def advice(doc: dict[str, Any], catalog: list[dict[str, Any]], any_length: bool 
 
 def places_missing(doc: dict[str, Any], catalog: list[dict[str, Any]]) -> list[str]:
     """Video shots that happen in no place of the cast: words in a prompt give a different set each time, only a picture keeps it."""
-    videos = [shot for shot in doc["shots"] if shot.get("included", True) and (entry := resolve(catalog, shot["generation"].get("template"))) and entry["task"] in VIDEO_TASKS]
+    videos = [shot for shot in doc["shots"] if shot.get("included", True) and (entry := resolve(catalog, shot["generation"].get("template"))) and entry["task"] in MOVING_TASKS]
     places = {member["id"] for member in doc["cast"] if model.is_place(member) and (member.get("master") or member.get("images"))}
     if len(videos) < 3:
         return []
@@ -351,9 +400,16 @@ def lint(doc: dict[str, Any], catalog: list[dict[str, Any]], shot_ids: list[str]
     template than the one the user picked for their kind."""
     pictured = set(cast_with_pictures(doc))
     picks, user = effective(doc, catalog), chosen(doc, catalog)
-    warnings = []
+    warnings, unstaged = [], []
     for shot in doc["shots"]:
         if shot_ids is not None and shot["id"] not in shot_ids or shot.get("locked"):
+            continue
+        if shot.get("staged"):  # its template and settings are its staging's
+            if shot.get("prompt_stale"):
+                warnings.append(f"{shot['id']} changed since it was staged in 3D (what happens in it, its motion, cast, lines or length): bring its shot of the screenplay up to date, then stage_3d(shots=[\"{shot['id']}\"]).")
+            continue
+        if stageable(doc, shot, catalog):  # stage_3d gives it its template and settings
+            unstaged += [shot["id"]] if shot.get("included", True) else []
             continue
         entry = resolve(catalog, shot["generation"].get("template"))
         if entry is None:
@@ -366,6 +422,9 @@ def lint(doc: dict[str, Any], catalog: list[dict[str, Any]], shot_ids: list[str]
             suggestion = lip_synced_with_cast(picks, catalog) if entry["audio"] else picks.get("image_edits") if entry["task"] == "gen_image" else picks.get("cast_shots")
             warnings.append(f"{shot['id']} shows {', '.join(sorted(shown))} but its template {entry_name(entry)} takes no reference images"
                             + (f": use {suggestion} with their pictures as references." if suggestion else "."))
+        elif own_audio(shot) and not (entry["audio"] or entry["soundtrack"]):  # the user's audio would be left out
+            able = lip_synced_with_cast(picks, catalog) if shown else picks.get("cast_shots_lip_synced")
+            warnings.append(f"{shot['id']} follows the user's own audio, but its template {entry_name(entry)} follows no audio" + (f": use {able}." if able else "."))
         elif driven and not settings.get("audio_guide") and not shot.get("audio_slice") and not lines:  # render speaks and joins a shot's lines itself
             warnings.append(f"{shot['id']} is driven by audio but has none: " + ("give its audio_slice and the song as audio_guide." if doc["brief"].get("song")
                             else "write its dialogue (render speaks it) or give an audio_guide."))
@@ -386,6 +445,8 @@ def lint(doc: dict[str, Any], catalog: list[dict[str, Any]], shot_ids: list[str]
         if lines and "<d>" in str(settings.get("prompt") or "") and not model_speaks(doc, shot, entry):  # the model would speak in a voice of its own, not the speaker's sample
             warnings.append(f"{shot['id']} writes its spoken words in the prompt (<d>): the model voices them itself, in a voice of its own. "
                             "Speak the lines with `speak` and leave their words out of the prompt: render drives the lips with the recordings.")
+    if unstaged:
+        warnings.append(f"Not staged in 3D yet, as the brief asks: {', '.join(unstaged)}. Give each its shot in the screenplay and call stage_3d: render refuses them until then.")
     return warnings
 
 
@@ -405,6 +466,10 @@ def template_for(doc: dict[str, Any], shot: dict[str, Any], catalog: list[dict[s
     shown = set(cast_with_pictures(doc)) & set(shot.get("cast") or [])
     if doc["brief"]["kind"] == "story":
         return picks.get("image_edits" if shown else "images")
+    if own_audio(shot):  # the user's audio: a template that follows it
+        return (lip_synced_with_cast(picks, catalog) if shown else None) or picks.get("cast_shots_lip_synced")
+    if doc["brief"].get("screenplay_3d") and doc["brief"]["kind"] != "remake" and "staged_shots" in picks and not shot.get("audio_slice"):  # staged in 3D first: stage_3d gives it its mock-up
+        return picks["staged_shots"]
     if doc["brief"].get("voices_from_model") and shot.get("dialogue") and not shot.get("audio_slice") and not cut_on_the_song(doc) and (template := voicing_template(doc, catalog, bool(shown))):
         return template
     if shot.get("audio_slice") or shot.get("dialogue") and not model.on_the_song(doc):

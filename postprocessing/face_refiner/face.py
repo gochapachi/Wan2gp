@@ -10,12 +10,12 @@ import gc
 import heapq
 import json
 import math
-import os
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from tqdm import tqdm
 
 from shared.utils.utils import get_default_workers, process_images_multithread
 
@@ -45,11 +45,13 @@ def frames_to_sample(frames: torch.Tensor, source_format: str, source_dtype: tor
 
 
 def _bgr(frame) -> np.ndarray:
+    import cv2
+
     if torch.is_tensor(frame):
         frame = frame[..., :3].cpu().numpy() if frame.dtype == torch.uint8 else frame[..., :3].clamp(0, 1).mul(255).byte().cpu().numpy()
     else:
         frame = np.asarray(frame.convert("RGB"), dtype=np.uint8)
-    return frame[..., ::-1].copy()
+    return cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
 
 
 def _smooth(values: np.ndarray, window: int, method: str = "gaussian") -> np.ndarray:
@@ -148,53 +150,10 @@ def _continuity_cost(box, previous) -> float:
     return math.hypot(cx - previous[0], cy - previous[1]) + abs(size - previous[2]) * 2.0
 
 
-def _estimate_insightface_norm(lmk, image_size=112, mode="arcface"):
-    from insightface.utils import face_align
+def _insightface_app(allowed_modules=None):
+    from preprocessing.face_analysis.analysis import FaceAnalysis
 
-    assert lmk.shape == (5, 2)
-    assert image_size % 112 == 0 or image_size % 128 == 0
-    ratio = image_size / (112.0 if image_size % 112 == 0 else 128.0)
-    dst = face_align.arcface_dst * ratio
-    if image_size % 112 != 0:
-        dst[:, 0] += 8.0 * ratio
-    transform = face_align.trans.SimilarityTransform
-    if hasattr(transform, "from_estimate"):
-        return transform.from_estimate(lmk, dst).params[:2]
-    legacy = transform()
-    legacy.estimate(lmk, dst)
-    return legacy.params[:2]
-
-
-def _insightface_app(allowed_modules=None, model_dir=None):
-    import onnxruntime
-    from insightface.app import FaceAnalysis
-    from insightface.model_zoo import model_zoo
-    from insightface.utils import face_align
-
-    available = set(onnxruntime.get_available_providers())
-    providers = [provider for provider in ("CUDAExecutionProvider", "CPUExecutionProvider") if provider in available]
-    onnxruntime.set_default_logger_severity(3)
-    face_align.estimate_norm = _estimate_insightface_norm
-    required = {"det_10g.onnx": "detection", "2d106det.onnx": "landmark_2d_106", "w600k_r50.onnx": "recognition"}
-    missing = [filename for filename in required if not os.path.isfile(os.path.join(model_dir, filename))]
-    if missing:
-        raise FileNotFoundError(f"Missing WanGP-managed InsightFace assets: {', '.join(missing)}")
-    allowed_modules = allowed_modules or ["detection", "recognition"]
-    app = FaceAnalysis.__new__(FaceAnalysis)
-    app.models = {}
-    app.model_dir = model_dir
-    for filename, expected_task in required.items():
-        if expected_task not in allowed_modules:
-            continue
-        model = model_zoo.get_model(os.path.join(model_dir, filename), providers=providers)
-        if model is None or model.taskname != expected_task:
-            raise RuntimeError(f"Unexpected InsightFace model in {filename}")
-        app.models[model.taskname] = model
-    if "detection" not in app.models:
-        raise RuntimeError("WanGP-managed InsightFace assets do not contain a face detector")
-    app.det_model = app.models["detection"]
-    app.prepare(ctx_id=0 if "CUDAExecutionProvider" in providers else -1, det_size=(640, 640))
-    return app
+    return FaceAnalysis(allowed_modules or ["detection", "recognition"])
 
 
 def _embeddings(app, frame: torch.Tensor):
@@ -207,21 +166,10 @@ def _embeddings(app, frame: torch.Tensor):
 
 
 def _release_insightface(app) -> bool:
-    if app is None:
-        return False
-    models = list(app.models.values())
-    app.det_model = None
-    app.models.clear()
-    for model in models:
-        model.session = None
-        center_cache = getattr(model, "center_cache", None)
-        if center_cache is not None:
-            center_cache.clear()
-    models.clear()
-    return True
+    return app is not None and app.release()
 
 
-def select_reference_frame(frames, face_boxes, max_candidates=120, insightface_model_dir=None) -> int:
+def select_reference_frame(frames, face_boxes, max_candidates=120, *, frame_detections=None) -> int:
     import cv2
 
     detected = [(index, box) for index, box in enumerate(face_boxes) if box is not None]
@@ -236,9 +184,12 @@ def select_reference_frame(frames, face_boxes, max_candidates=120, insightface_m
     app = None
     observations = []
     try:
-        app = _insightface_app(["detection", "landmark_2d_106"], insightface_model_dir)
+        frame_detections = {} if frame_detections is None else frame_detections
+        needs_detector = any(index not in frame_detections for index, _ in candidates)
+        app = _insightface_app(["detection", "landmark_2d_106"] if needs_detector else ["landmark_2d_106"])
         for index, box in candidates:
-            faces = app.get(_bgr(frames[index]))
+            image = _bgr(frames[index])
+            faces = app.get(image, frame_detections[index]) if index in frame_detections else app.get(image)
             if not faces:
                 continue
             matched = max(faces, key=lambda item: _iou(item.bbox, box))
@@ -256,7 +207,7 @@ def select_reference_frame(frames, face_boxes, max_candidates=120, insightface_m
             roll = abs(math.degrees(math.atan2(float(eye_vector[1]), float(eye_vector[0]))))
             mouth_open = abs(float(landmarks[53, 1] - landmarks[62, 1])) / eye_distance
             x0, y0, x1, y1 = np.round(matched.bbox).astype(int)
-            face_crop = _bgr(frames[index])[max(0, y0):max(y0 + 1, y1), max(0, x0):max(x0 + 1, x1)]
+            face_crop = image[max(0, y0):max(y0 + 1, y1), max(0, x0):max(x0 + 1, x1)]
             sharpness = float(cv2.Laplacian(cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
             observations.append({"index": index, "height": box[3] - box[1], "yaw": yaw, "roll": roll,
                                  "mouth": mouth_open, "sharpness": sharpness, "confidence": float(matched.det_score)})
@@ -269,7 +220,7 @@ def select_reference_frame(frames, face_boxes, max_candidates=120, insightface_m
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         if released:
-            print("[FaceRefine] Unloaded InsightFace ONNX sessions before decoding")
+            print("[FaceRefine] Unloaded face analysis models before decoding")
 
     if not observations:
         return largest_index
@@ -373,13 +324,13 @@ def _detect(frames, detector_path, confidence, abort_callback=None, progress_cal
     return detections
 
 
-def _select_track(frames, detections, identity_track=True, identity_threshold=0.28, identity_reference=None, select="largest", insightface_model_dir=None):
+def _select_track(frames, detections, identity_track=True, identity_threshold=0.28, identity_reference=None, select="largest"):
     use_identity = identity_track and bool(detections and (len(detections[0]) > 1 or identity_reference is not None))
     app = anchor = None
     identity_matches = continuity_matches = conflicts = 0
     if use_identity:
         try:
-            app = _insightface_app(model_dir=insightface_model_dir)
+            app = _insightface_app()
             if identity_reference is not None:
                 candidates = _embeddings(app, identity_reference)
                 if candidates:
@@ -443,18 +394,22 @@ def _select_track(frames, detections, identity_track=True, identity_threshold=0.
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         if released:
-            print("[FaceRefine] Unloaded InsightFace ONNX sessions before refinement")
+            print("[FaceRefine] Unloaded face analysis models before refinement")
     return selected, identity_matches, continuity_matches, conflicts
 
 
-def _aligned_embeddings(app, frame, boxes):
-    candidates = _embeddings(app, frame)
+def _aligned_embeddings(app, frame, boxes, frame_detections=None, index=None):
+    image = _bgr(frame)
+    detections = app.detect(image)
+    if frame_detections is not None:
+        frame_detections[index] = detections
+    candidates = [(face.bbox.tolist(), face.normed_embedding) for face in app.get(image, detections)]
     aligned, used = [None] * len(boxes), set()
     for box_index, box in enumerate(boxes):
-        matches = sorted(((float(_iou(box, candidate_box)), index, embedding) for index, (candidate_box, embedding) in enumerate(candidates) if index not in used), reverse=True)
+        matches = sorted(((float(_iou(box, candidate_box)), i) for i, (candidate_box, _) in enumerate(candidates) if i not in used), reverse=True)
         if matches and matches[0][0] >= 0.3:
-            _overlap, candidate_index, embedding = matches[0]
-            aligned[box_index] = embedding
+            _overlap, candidate_index = matches[0]
+            aligned[box_index] = candidates[candidate_index][1]
             used.add(candidate_index)
     return aligned
 
@@ -684,8 +639,8 @@ def _associate_tracks(detections, frame_embeddings, identity_threshold=0.28, sho
 
 
 def _select_tracks(frames, detections, face_count=1, identity_threshold=0.28, reference_images=None,
-                   auto_min_face_height=32, auto_min_presence=0.2, insightface_model_dir=None,
-                   abort_callback=None, progress_callback=None):
+                   auto_min_face_height=32, auto_min_presence=0.2,
+                   abort_callback=None, progress_callback=None, frame_detections=None):
     app = None
     shot_boundaries = _shot_boundaries(frames)
     if shot_boundaries:
@@ -693,12 +648,12 @@ def _select_tracks(frames, detections, face_count=1, identity_threshold=0.28, re
     frame_embeddings = [[None] * len(boxes) for boxes in detections]
     references = list(reference_images or [])
     try:
-        app = _insightface_app(model_dir=insightface_model_dir)
+        app = _insightface_app()
         for frame_index, boxes in enumerate(detections):
             if callable(abort_callback) and abort_callback():
                 return None
             if boxes:
-                frame_embeddings[frame_index] = _aligned_embeddings(app, frames[frame_index], boxes)
+                frame_embeddings[frame_index] = _aligned_embeddings(app, frames[frame_index], boxes, frame_detections, frame_index)
             if callable(progress_callback):
                 progress_callback("Matching face identities", frame_index + 1, len(detections))
         tracks = _associate_tracks(detections, frame_embeddings, identity_threshold, shot_boundaries, progress_callback)
@@ -717,7 +672,7 @@ def _select_tracks(frames, detections, face_count=1, identity_threshold=0.28, re
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         if released:
-            print("[FaceRefine] Unloaded InsightFace ONNX sessions before refinement")
+            print("[FaceRefine] Unloaded face analysis models before refinement")
 
     matches = []
     for reference_index, embedding in enumerate(reference_embeddings):
@@ -806,9 +761,9 @@ def crop_face_track(frames, transform, start=0, stop=None, *, uint8_storage=Fals
     return crops
 
 
-def best_reference_crop(frames, transform, insightface_model_dir=None):
+def best_reference_crop(frames, transform, frame_detections=None):
     """The track's best face as its stabilized crop: (frame index, uint8 (3, height, width)), chosen by select_reference_frame (large, frontal, mouth closed, sharp)."""
-    frame = select_reference_frame(frames, transform["raw_face_boxes"], insightface_model_dir=insightface_model_dir)
+    frame = select_reference_frame(frames, transform["raw_face_boxes"], frame_detections=frame_detections)
     return frame, crop_face_track(frames, transform, frame, frame + 1, uint8_storage=True)[:, 0]
 
 
@@ -911,7 +866,7 @@ def _crop_track(frames, selected, *, confidence=0.35, crop_factor=2.5, canvas_wi
                  "crop_factor": float(crop_factor), "largest_face_frame": largest_face_frame, "reduce_large": bool(canvas_tiers)}
     magnifications = [canvas_height / max(box[3], 1e-6) for box in boxes]
     padded = sum(x < 0.0 or y < 0.0 or x + width > source_w or y + height > source_h for x, y, width, height in boxes)
-    print(f"[FaceRefine] {track_label}: frames={frame_count} detected={int(valid.sum())} ({valid.mean() * 100:.0f}%) optical-flow={int(via_flow.sum())} body-fallback={int(via_body.sum())} short-gap={int(active.sum() - known.sum())} inactive={int((~active).sum())} discontinuities={discontinuities}")
+    tqdm.write(f"[FaceRefine] {track_label}: frames={frame_count} detected={int(valid.sum())} ({valid.mean() * 100:.0f}%) optical-flow={int(via_flow.sum())} body-fallback={int(via_body.sum())} short-gap={int((active & ~known).sum())} inactive={int((~active).sum())} discontinuities={discontinuities}")
     print(f"[FaceRefine] kept face centered with border padding in {padded}/{frame_count} edge frames")
     print(f"[FaceRefine] face height min={face_h.min():.0f}px mean={face_h.mean():.0f}px max={face_h.max():.0f}px; magnification into {canvas_width}x{canvas_height}: min={min(magnifications):.2f}x mean={np.mean(magnifications):.2f}x max={max(magnifications):.2f}x")
     print(f"[FaceRefine] per-frame denoise strength {strengths.max():.2f} (smallest) .. {strengths.min():.2f} (largest), mean={strengths.mean():.2f}")
@@ -924,11 +879,11 @@ def track_and_crop(frames, detector_path, *, confidence=0.35, crop_factor=2.5, c
                    size_mode="per_frame", identity_track=True, identity_threshold=0.28, identity_reference=None, select="largest",
                    fallback_detector_path=None, fallback_head_frac=0.5, strength_small_face=0.85,
                    strength_large_face=0.85, scale_mode="absolute_px", face_px_small=30.0, face_px_large=120.0,
-                   strength_gamma=1.0, strength_smooth_frames=9, insightface_model_dir=None, abort_callback=None, progress_callback=None):
+                   strength_gamma=1.0, strength_smooth_frames=9, abort_callback=None, progress_callback=None):
     detections = _detect(frames, detector_path, confidence, abort_callback, progress_callback)
     if detections is None:
         return None
-    selected, identity_matches, continuity_matches, conflicts = _select_track(frames, detections, identity_track, identity_threshold, identity_reference, select, insightface_model_dir)
+    selected, identity_matches, continuity_matches, conflicts = _select_track(frames, detections, identity_track, identity_threshold, identity_reference, select)
     print(f"[FaceRefine] tracking: {continuity_matches} by continuity, {conflicts} ambiguous ({identity_matches} resolved by face identity)")
     return _crop_track(frames, selected, confidence=confidence, crop_factor=crop_factor, canvas_width=canvas_width, canvas_height=canvas_height,
                        canvas_mode=canvas_mode, smooth_window=smooth_window, size_smooth_window=size_smooth_window, smooth_method=smooth_method,
@@ -943,12 +898,12 @@ def track_faces(frames, detector_path, *, face_count=1, reference_images=None, c
                 smooth_method="gaussian", size_mode="per_frame", identity_threshold=0.28, fallback_detector_path=None,
                 auto_min_face_height=32, auto_min_presence=0.2, fallback_head_frac=0.5, strength_small_face=0.85, strength_large_face=0.85, scale_mode="absolute_px",
                 face_px_small=30.0, face_px_large=120.0, strength_gamma=1.0, strength_smooth_frames=9,
-                insightface_model_dir=None, abort_callback=None, progress_callback=None):
+                abort_callback=None, progress_callback=None, frame_detections=None):
     detections = _detect(frames, detector_path, confidence, abort_callback, progress_callback)
     if detections is None:
         return None
-    tracks = _select_tracks(frames, detections, face_count, identity_threshold, reference_images, auto_min_face_height, auto_min_presence, insightface_model_dir,
-                            abort_callback, progress_callback)
+    tracks = _select_tracks(frames, detections, face_count, identity_threshold, reference_images, auto_min_face_height, auto_min_presence,
+                            abort_callback, progress_callback, frame_detections)
     if tracks is None:
         return None
     if not tracks:

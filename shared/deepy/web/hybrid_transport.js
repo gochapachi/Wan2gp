@@ -31,6 +31,7 @@
       // Otherwise suspended tabs can dispatch a whole backlog concurrently.
       galleryPending = true;
       galleryDirty = false;
+      WAC.setBridgeValue('#wangp-gallery-stale textarea', window.WanGPGallerySelection?.stale() ? '1' : '');
       click('deepy_hybrid_gallery_sync');
     }
     function requestGallery() {
@@ -39,6 +40,7 @@
       // snapshot/restoration/focus notifications from the same browser task.
       if (galleryTask === null) galleryTask = setTimeout(() => {galleryTask = null; flushGallery();}, 0);
     }
+    WAC.repairGallery = requestGallery;
     let errorSequence = 0;
     function showError(data) {
       // Let Gradio render its native popup, including duration/title/visibility.
@@ -73,6 +75,13 @@
     }
     function catalog(state) {
       WAC.consumePayload({type: 'session_catalog', sessions: state.sessions, active_session_id: state.active_session_id, multi_session_enabled: state.multi_session});
+      const title = document.querySelector('#assistant_chat_html .chat__plugin-session');
+      if (state.plugin_session) {
+        const label = title || document.createElement('div');
+        label.className = 'chat__plugin-session';
+        label.textContent = label.title = state.active_session_title;
+        if (!title) WAC.shell()?.prepend(label);
+      } else title?.remove();
     }
     function restoring(value) {
       restoration = value;
@@ -118,7 +127,12 @@
       unauthorized: () => {unauthorized = true; notice('Sign in to the Web app, then return here.', true);},
     });
     WAC.saveDisplaySettings = values => transport.request('display-settings', values);
-    WAC.requestCanonicalSync = () => {transport.request('state').then(state => WAC.consumePayload(state.chat)).catch(error => showError(error.notification || error.message)); return true;};
+    WAC.requestCanonicalSync = (opening = false) => WAC.recoverChat(transport.request('chat'), (chat, state) => {
+      WAC.consumePayload(chat);
+      catalog(state);
+      if (opening && state.plugin_session && WAC.dockOpen) WAC.scrollToBottomAfterLayout();
+    }, error => showError(error.notification || error.message));
+    WAC.onChatOpen = () => WAC.requestCanonicalSync(true);
     WAC.submitRequest = async (text, id, steering = false) => {
       WAC.clearRequestInput(text);
       try {await WAC.waitForChatUpload(); WAC.acceptRestorationSubmission(id, await transport.request('messages', {text, submission_id: id, steering}));}
@@ -134,18 +148,22 @@
     const workspaceInfo = message => galleryTabs.dispatchEvent(new CustomEvent('gradio', {bubbles: true, detail: {event: 'info', data: message}}));
     const workspaces = new WanGPWorkspacePicker(galleryTabs, (path, payload) => transport.request(path, payload), notice, {info: workspaceInfo});
     let sessionWorkspaces = null;
-    function syncSessionWorkspaces() {
-      const host = document.querySelector('#deepy-session-workspaces');
+    function mountSessionWorkspaces() {
+      if (sessionWorkspaces?.node.isConnected) return;
+      sessionWorkspaces?.dialog.remove();
+      sessionWorkspaces = null;
+      const host = document.getElementById('deepy-session-workspaces');
       if (!host) return;
-      if (sessionWorkspaces?.node.parentNode !== host) {
-        sessionWorkspaces?.dialog.remove();
-        sessionWorkspaces = new WanGPWorkspacePicker(host, (path, payload) => transport.request(path, payload), notice, {deepy: true, management: false});
-      }
+      sessionWorkspaces = new WanGPWorkspacePicker(host, (path, payload) => transport.request(path, payload), notice, {deepy: true, management: false});
       sessionWorkspaces.render(workspaces.state, true);
     }
     // Gradio mounts this field when its Sessions tab becomes visible.
-    new MutationObserver(syncSessionWorkspaces).observe(document.querySelector('#assistant_chat_settings_panel'), {childList: true, subtree: true});
-    function renderWorkspaces(state, reset = false) {workspaces.render(state, reset); syncSessionWorkspaces();}
+    new MutationObserver(mountSessionWorkspaces).observe(document.querySelector('#assistant_chat_settings_panel'), {childList: true, subtree: true});
+    function renderWorkspaces(state, reset = false) {
+      workspaces.render(state, reset);
+      if (sessionWorkspaces?.node.isConnected) sessionWorkspaces.render(workspaces.state, true);
+      else mountSessionWorkspaces();
+    }
     const viewer = new WanGPWorkspaceViewer(workspaces, transport);
     WAC.queuedRequestAction = (action, message_id, text) => {control('queued', {action, message_id, text}); return true;};
     WAC.stopBridgeTargets = () => [{click: () => control('stop')}];

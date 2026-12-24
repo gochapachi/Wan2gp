@@ -24,7 +24,7 @@ from . import production as model, titles
 WEB = Path(__file__).with_name("web")
 GUIDE = Path(__file__).resolve().parents[2] / "docs" / "SHOWRUNNER.md"
 GALLERY = Path(__file__).resolve().parents[2] / "shared" / "gradio"
-GALLERY_ZOOM = ("image_zoom.js", "image_zoom.css")  # the zoom of WanGP's image gallery, for the page's own image previews
+GALLERY_ZOOM = ("image_zoom.js", "image_zoom.css", "page_gpu.js", "media_viewer.js", "media_viewer.css")  # WanGP's shared media viewer and its gallery zoom; its mark of a page drawn with a GPU
 ASSET = re.compile(r"(?:js|css)/[\w.-]+\.(?:js|css)|icons/[\w.-]+\.svg|[\w.-]+\.(?:svg|png|webmanifest)")
 
 
@@ -49,6 +49,11 @@ class DirectorRequest(BaseModel):
     task: str
     message: str = ""
     shots: list[str] = Field(default_factory=list)
+    new_version: bool = True  # False: the task ends without assembling, the user makes the next version
+
+
+class SongVoiceRequest(BaseModel):
+    singers: list[str]  # who sings, first heard first (two for a duet): cast ids or voice samples of the production (their paths)
 
 
 class TemplatePick(BaseModel):
@@ -101,6 +106,11 @@ class Steer(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
 
 
+class UpscaleRequest(BaseModel):
+    process: str  # one of /api/upscalers' ids
+    multiplier: float | None = None  # one of its multipliers, when it offers some
+
+
 def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
     app = FastAPI(title=title, docs_url=None, redoc_url=None, openapi_url=None)
     store = showrunner.store
@@ -129,7 +139,8 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        page = (WEB / "index.html").read_text(encoding="utf-8")
+        from shared.deepy.chat import embed_plugin_chat
+        page = embed_plugin_chat((WEB / "index.html").read_text(encoding="utf-8"))
         # Stylesheets and icons get a version; ES modules must keep one URL each (an import of ./app.js would otherwise load a second app).
         page = re.sub(r'href="(assets/)([^"?]+)"', lambda match: f'href="{match[1]}{match[2]}?v={(WEB / match[2]).stat().st_mtime_ns}"' if (WEB / match[2]).is_file() else match[0], page)
         return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
@@ -257,15 +268,15 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
 
     @app.delete("/api/productions/{production_id}")
     def trash(production_id: str):
-        production(production_id)
-        showrunner.director.stop(production_id)
-        store.trash(production_id)
+        from shared.deepy.plugin_jobs import deleting_workspace
+        with deleting_workspace(production(production_id).folder / "media"):
+            showrunner.trash_workspace(production_id)
         return {"trashed": production_id}
 
     @app.post("/api/productions/{production_id}/upload")
     async def upload(production_id: str, file: UploadFile = File(...), role: str = Form("bin"), target: str | None = Form(None)):
         production(production_id)
-        if role not in ("bin", "song", "source", "reference", "cast", "take", "shot", "painted", "track", "subtitles"):
+        if role not in ("bin", "song", "source", "reference", "cast", "take", "shot", "painted", "track", "subtitles", "start", "end", "line", "audio"):
             raise HTTPException(400, "Unknown upload role.")
         with tempfile.NamedTemporaryFile(delete=False, suffix=Path(file.filename or "").suffix) as handle:
             shutil.copyfileobj(file.file, handle)
@@ -350,12 +361,24 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
     @app.post("/api/productions/{production_id}/director")
     def direct(production_id: str, request: DirectorRequest):
         production(production_id)
-        return showrunner.director.start(production_id, request.task, request.message, request.shots)
+        return showrunner.director.start(production_id, request.task, request.message, request.shots, request.new_version)
 
     @app.post("/api/productions/{production_id}/director/steer")
     def steer(production_id: str, request: Steer):
         production(production_id)
         showrunner.director.steer(production_id, request.text)
+        return showrunner.director.status(production_id)
+
+    @app.post("/api/productions/{production_id}/director/queue")
+    def queue(production_id: str, request: Steer):
+        production(production_id)
+        showrunner.director.queue(production_id, request.text)
+        return showrunner.director.status(production_id)
+
+    @app.post("/api/productions/{production_id}/director/queue/{index}/remove")
+    def unqueue(production_id: str, index: int):
+        production(production_id)
+        showrunner.director.unqueue(production_id, index)
         return showrunner.director.status(production_id)
 
     @app.post("/api/productions/{production_id}/director/pause")
@@ -420,6 +443,24 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
     def rerun(production_id: str, shot_id: str):
         production(production_id)
         return showrunner.rerun(production_id, shot_id)
+
+    @app.get("/api/upscalers")
+    def upscalers():
+        return {"upscalers": showrunner.host.upscalers()}
+
+    @app.post("/api/productions/{production_id}/versions/{deliverable_id}/upscale")
+    def upscale(production_id: str, deliverable_id: str, request: UpscaleRequest):
+        production(production_id)
+        return showrunner.upscale_version(production_id, deliverable_id, request.process, request.multiplier)
+
+    @app.get("/api/singer-voice")
+    def singer_voice():
+        return {"unavailable": showrunner.host.singer_voice_unavailable()}
+
+    @app.post("/api/productions/{production_id}/song-voice")
+    def song_voice(production_id: str, request: SongVoiceRequest):
+        production(production_id)
+        return showrunner.change_singer_voice_directly(production_id, request.singers)
 
     @app.post("/api/productions/{production_id}/render")
     def render_now(production_id: str, request: RenderRequest):

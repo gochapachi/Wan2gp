@@ -22,15 +22,17 @@ import torch
 
 from shared.utils.hf import build_hf_url
 
+from .dmad import LCM_SOLVER
 
-P_H3_IMAGE_ARCHITECTURE = "minimax_h3_image"
+
+P_H3_IMAGE_ARCHITECTURE = "minimax_p_h3_image"
 P_H3_IMAGE_REPO_ID = "DeepBeepMeep/MiniMax-H3"
 P_H3_IMAGE_TEXT_ENCODER_FOLDER = "P-H3-Image-Qwen3-VL-4B"
 P_H3_IMAGE_TEXT_ENCODER_BF16 = "P-H3-Image-Qwen3-VL-4B_bf16.safetensors"
 P_H3_IMAGE_TEXT_ENCODER_INT8 = "P-H3-Image-Qwen3-VL-4B_int8_convrot.safetensors"
 P_H3_IMAGE_FOLDER = "p_h3_image"
 P_H3_IMAGE_VAE_FILE = f"{P_H3_IMAGE_FOLDER}/p_h3_image_vae_fp16.safetensors"
-P_H3_IMAGE_VAE_INT8_FILE = f"{P_H3_IMAGE_FOLDER}/p_h3_image_vae_int8_convrot.safetensors"
+P_H3_IMAGE_VAE_INT8_FILE = f"{P_H3_IMAGE_FOLDER}/p_h3_image_vae_qkv_split_int8_convrot.safetensors"
 P_H3_IMAGE_SIGMAS = (1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718)
 P_H3_IMAGE_STEPS = len(P_H3_IMAGE_SIGMAS)
 P_H3_IMAGE_SHIFT = 12.0
@@ -95,6 +97,10 @@ The **pDMD** accelerator profiles add a LoRA that finishes the image in fewer st
 
 3 steps is a middle ground. Both profiles also work for edits. For the same seed they give a different composition than 8 steps. Without an accelerator, fewer than 8 steps leaves the image blurred and unfinished. At 8 steps the model uses its own tuned schedule; other step counts use the standard H3 schedule the pDMD LoRA is trained on. **P-H3-Image 8 Steps (Reset)** goes back to the default settings and keeps your other LoRAs.
 
+### Sampler
+
+**Sampler Solver / Scheduler** offers **Euler** (default) and **LCM**. LCM adds fresh noise after each step, like ComfyUI's LCM sampler, at the same speed. It gives a different picture for the same seed, of similar quality. In two-phase generation, phase 2 keeps its own sampler.
+
 ### Two Phases (Detail Pass)
 
 With 2 phases, phase 1 composes the image at half the width and height, WanGP enlarges it twice, and phase 2 redraws the details at full size from **Phase 2 Noise Level Start**. Two presets set this up and keep your other LoRAs:
@@ -109,6 +115,10 @@ Both start phase 2 at 0.7: composition and style hold, people can change. A lowe
 ### LoRAs
 
 This model shares the MiniMax H3 LoRA list. LoRAs made for FL2VA apply to it; Ref2VA LoRAs are listed too, but this model is built on FL2VA. For the same reason Open-H3 Regenerate 2K IC, a Ref2VA LoRA, is refused here: use the Regenerate 2K presets. Accelerators made for H3 video have not been checked on this model.
+
+### Several Images
+
+**Number of Images** generates several variations of the same prompt together, faster than one after the other; the first keeps the composition a single generation with the same seed gives, with slightly different fine details. It works with one phase: the two-phase Regenerate presets make one image at a time.
 
 ### Limits
 
@@ -144,7 +154,7 @@ With several images, name them: `Edit <Picture 1>. The woman wears the straw hat
 WanGP adds `Edit <Picture 1>.` when an edit prompt does not start with it.
 """
 
-P_H3_IMAGE_DEEPY_INFOS = """Single images from `prompt`, or edits with 1 to 8 ordered `image_refs`; no video or audio. Euler, no guidance or negative prompt. `num_inference_steps` defaults to 8 (the checkpoint's own schedule); other counts use H3's shift-12 schedule and need an accelerator: the `pDMD 2 Steps` / `pDMD 4 Steps` accelerator profiles add the pDMD LoRA to `activated_loras`. Whole image about 2.5x faster at 2 steps, 1.6x at 4; 2 steps can invent pseudo-text on graphic prompts, 4 steps is the choice for quoted text and flat graphics; both work for edits and change the composition against 8 steps at the same seed; without the LoRA, fewer than 8 steps gives blurred, unfinished images. Profile `P-H3-Image 8 Steps (Reset)` clears accelerators (`loras_multipliers` `|`), 8 steps, one phase. `guidance_phases` 2: phase 1 at half width and height, H3 latent upscaler x2, phase 2 at full size from `switch_threshold` (min 0.7) for `num_inference_steps2` steps; the built-in P-H3-Image LoRA applies to both phases; without a selected accelerator with a nonzero phase-2 multiplier, the FL2VA LoRA Accelerator (Lightx2v 4 Steps) is added at `0;1`; accelerators count only before `|` in `loras_multipliers` (profiles and presets store `1;0 0;1|`), so without the bar that accelerator stacks on Regenerate. Presets (not accelerator profiles) `pDMD 2 Steps + Regenerate 2K Detail` (pDMD `1;0`, `open_h3_regenerate_2k_lora.safetensors` `0;1`, 2 + 3 steps) and `Regenerate 2K Detail (8 + 3 Steps)` use `custom_sigmas` `; 0.7, 0.659794, 0.513173` (Regenerate's 0.909375 / 0.857143 / 0.666667 grid scaled to start 0.7; scale to 0.5 for portraits). `custom_sigmas`: commas between descending sigmas below 1, `;` between exactly `guidance_phases` slots, blank slot = default schedule. Best at 8 MP (`2912x2912`, `3360x2496`, `2496x3360`, `3552x2368`, `2368x3552`, `3872x2176`, `2176x3872`); edits at 4 or 8 MP; artifacts in faces and hands grow below that. `video_prompt_type`: empty = text to image; `KI` = edit, first image defines output proportions within `resolution` (usual choice); `I` = edit on the exact `resolution`. The first image is edited, the others are references `<Picture 2>` and so on. Each image is used at its own size between 1 and 8 MP, so many large images need much more memory and time. Prompt enhancer is off by default; short prompts render weakly, so write full prompts. Weak on hands, small background people and dense text; short quoted text renders well. `activated_loras` come from the MiniMax H3 list: use FL2VA LoRAs, since this model is built on FL2VA; `open_h3_regenerate_2k_ic_lora_bf16.safetensors` (Ref2VA) is refused; H3 video accelerators other than pDMD are unchecked here."""
+P_H3_IMAGE_DEEPY_INFOS = """Single images from `prompt`, or edits with 1 to 8 ordered `image_refs`; no video or audio. `sample_solver` `euler` (default) or `lcm` (fresh noise after each step as in ComfyUI's LCM: same speed, a different picture for the seed, similar quality; phase 2 keeps its own sampler). No guidance or negative prompt. `num_inference_steps` defaults to 8 (the checkpoint's own schedule); other counts use H3's shift-12 schedule and need an accelerator: the `pDMD 2 Steps` / `pDMD 4 Steps` accelerator profiles add the pDMD LoRA to `activated_loras`. Whole image about 2.5x faster at 2 steps, 1.6x at 4; 2 steps can invent pseudo-text on graphic prompts, 4 steps is the choice for quoted text and flat graphics; both work for edits and change the composition against 8 steps at the same seed; without the LoRA, fewer than 8 steps gives blurred, unfinished images. Profile `P-H3-Image 8 Steps (Reset)` clears accelerators (`loras_multipliers` `|`), 8 steps, one phase. `guidance_phases` 2: phase 1 at half width and height, H3 latent upscaler x2, phase 2 at full size from `switch_threshold` (min 0.7) for `num_inference_steps2` steps; the built-in P-H3-Image LoRA applies to both phases; without a selected accelerator with a nonzero phase-2 multiplier, the FL2VA LoRA Accelerator (Lightx2v 4 Steps) is added at `0;1`; accelerators count only before `|` in `loras_multipliers` (profiles and presets store `1;0 0;1|`), so without the bar that accelerator stacks on Regenerate. Presets (not accelerator profiles) `pDMD 2 Steps + Regenerate 2K Detail` (pDMD `1;0`, `open_h3_regenerate_2k_lora.safetensors` `0;1`, 2 + 3 steps) and `Regenerate 2K Detail (8 + 3 Steps)` use `custom_sigmas` `; 0.7, 0.659794, 0.513173` (Regenerate's 0.909375 / 0.857143 / 0.666667 grid scaled to start 0.7; scale to 0.5 for portraits). `custom_sigmas`: commas between descending sigmas below 1, `;` between exactly `guidance_phases` slots, blank slot = default schedule. Best at 8 MP (`2912x2912`, `3360x2496`, `2496x3360`, `3552x2368`, `2368x3552`, `3872x2176`, `2176x3872`); edits at 4 or 8 MP; artifacts in faces and hands grow below that. `video_prompt_type`: empty = text to image; `KI` = edit, first image defines output proportions within `resolution` (usual choice); `I` = edit on the exact `resolution`. The first image is edited, the others are references `<Picture 2>` and so on. Each image is used at its own size between 1 and 8 MP, so many large images need much more memory and time. Prompt enhancer is off by default; short prompts render weakly, so write full prompts. Weak on hands, small background people and dense text; short quoted text renders well. `activated_loras` come from the MiniMax H3 list: use FL2VA LoRAs, since this model is built on FL2VA; `open_h3_regenerate_2k_ic_lora_bf16.safetensors` (Ref2VA) is refused; H3 video accelerators other than pDMD are unchecked here. `batch_size` up to 16 images denoised together, with `guidance_phases` 1 only (image 0 has the composition of the single image of that seed, fine details differ slightly)."""
 
 P_H3_IMAGE_DEEPY_PROMPT_INFOS = """Text to image: open with one sentence naming what the image physically is (`A photograph by...`, `A frame from a Japanese anime TV series`, `A two-color risograph print`), then one scene: viewpoint, one subject in a moment, a few supporting elements, light with a source and direction. Quote every visible word, keep strings short, say where they sit, end with `no other text`; without text, do not mention signs or labels. No hype words (stunning, epic, cinematic, vibrant, 8k, masterpiece); no very long prompts. Edit: `Edit <Picture 1>. <the change as the finished result>. Keep <everything that must stay> exactly as it is.` Name the exact object and its place, give new things a size relative to something present, list faces, poses, background and light to keep, quote new text. Other images are `<Picture 2>`, `<Picture 3>`."""
 
@@ -183,6 +193,7 @@ def query_p_h3_image_def(denoising_priority_infos):
         "dtype": "bf16",
         "device_explicit": True,
         "image_outputs": True,
+        "profile_type": "image",
         "cuda_graphs": ["transformer"],
         "tiny_vae_architecture": "minimax_h3_ref2va",
         "accelerated": "native",
@@ -190,7 +201,6 @@ def query_p_h3_image_def(denoising_priority_infos):
             {"name": "8 megapixel images", "aliases": ["high resolution", "high resolution photorealism"], "description": "Renders 8 MP photographs, film frames and graphic styles in 8 steps, or 2 to 4 with the pDMD accelerator."},
             {"name": "multi-image editing", "aliases": ["image composition"], "description": "Edits one image and combines elements from up to 7 further images."},
         ],
-        "image_batch_size_max": 1,
         "block_size": 32,
         "vae_block_size": 32,
         "resolution_budget": "2912x2912",
@@ -200,11 +210,11 @@ def query_p_h3_image_def(denoising_priority_infos):
         "phase_2_spatial_tiling": False,
         "switch_threshold": {"label": "Phase 2 Noise Level Start", "type": "number", "min": 0.7, "max": 1.0, "step": 0.0001},
         "custom_sigmas": True,
-        "custom_sigmas_schedulers": ["euler"],
+        "custom_sigmas_schedulers": ["euler", LCM_SOLVER],
         "inference_steps": True,
         "inference_steps2": True,
         "flow_shift": False,
-        "sample_solvers": [("Euler", "euler")],
+        "sample_solvers": [("Euler", "euler"), ("LCM", LCM_SOLVER)],
         "no_negative_prompt": True,
         "custom_settings": [],
         "fit_into_canvas_image_refs": 0,
@@ -240,13 +250,13 @@ def query_p_h3_image_def(denoising_priority_infos):
         "text_encoder_URLs": [build_hf_url(P_H3_IMAGE_REPO_ID, P_H3_IMAGE_TEXT_ENCODER_FOLDER, filename) for filename in (P_H3_IMAGE_TEXT_ENCODER_BF16, P_H3_IMAGE_TEXT_ENCODER_INT8)],
         "system_configs": {},
         "system_configs2": {
-            "_name": "VAE",
+            "_id": "vae_precision", "_name": "VAE",
             "_default_label": "Auto",
             "fp16": {"name": "FP16", "video_vae_file": P_H3_IMAGE_VAE_FILE},
             "int8_convrot": {"name": "INT8 ConvRot Decoder", "video_vae_file": P_H3_IMAGE_VAE_INT8_FILE},
         },
         "system_configs3": {
-            "_name": "DiT Denoising Priority",
+            "_id": "priority", "_name": "DiT Denoising Priority",
             "_default_label": "Lower VRAM",
             "_infos": denoising_priority_infos,
             "lower_ram": {"name": "Lower RAM", "qkv_splitting": False},

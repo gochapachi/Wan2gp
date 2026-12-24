@@ -29,8 +29,9 @@ Model links below select a model when this guide is opened inside WanGP. When re
 | Talking characters and longer dialogue | [LongCat Avatar 1.5](modeltype:longcat_avatar_v1_5), [InfiniteTalk](modeltype:infinitetalk), [Magi Human Distill](modeltype:magi_human_distill) | LongCat Avatar and InfiniteTalk follow speech audio. Magi Human can generate speech with motion or follow supplied audio. |
 | General image generation | [Krea 2 Turbo](modeltype:krea2_turbo), [Z-Image Turbo](modeltype:z_image), [Flux 2 Klein 4B](modeltype:flux2_klein_4b) | Distilled choices for iteration. Compare their appearance, reference support and memory use on your own prompts. |
 | Image editing and references | [Qwen Image 2.1](modeltype:qwen_image_21_7B), [Qwen Image Edit Plus 2511](modeltype:qwen_image_edit_plus2_20B), [Krea 2 Identity Edit](modeltype:krea2_raw_edit) | Qwen 2.1 combines generation and editing with up to ten references. Edit Plus emphasizes image edits and identity. Krea Identity Edit accepts up to two references. |
-| Posters, typography and infographics | [Ming Image Design](modeltype:ming_image_0_1_design), [Ideogram 4](modeltype:ideogram4), [SenseNova U1.5](modeltype:sensenova_u1_5_8b_mot) | Ming and Ideogram offer structured layout helpers; SenseNova supports detailed native-4K layouts. Proofread generated text. |
+| Posters, typography and infographics | [Ming Image Design](modeltype:ming_image_0_1_design), [Ideogram 4.6](modeltype:ideogram4_6), [SenseNova U1.5](modeltype:sensenova_u1_5_8b_mot) | Ming and Ideogram offer structured layout helpers, and Ideogram 4.6 also edits from reference images; SenseNova supports detailed native-4K layouts. Proofread generated text. |
 | Editable transparent layers | [Ming Image Design-Layer](modeltype:ming_image_0_1_design_layer), [Qwen Image Layered](modeltype:qwen_image_layered_20B) | Decompose a flattened image into separate RGBA layers for further editing. |
+| Emotion and word edits | [dots.tts Edit 1.1](modeltype:dots_tts_edit) | Supply the recording and tag the words to change in an English or Mandarin transcript. |
 | Speech generation, editing and cleanup | [AuK Flash](modeltype:auk_flash), [AuK Base](modeltype:auk) | Describe the speech or the change to a source recording. Flash uses four steps; Base offers more sampling control. |
 | Cloned voices and dialogue | [Qwen3 TTS Base](modeltype:qwen3_tts_base), [IndexTTS 2.5](modeltype:index_tts25), [OmniVoice](modeltype:omnivoice) | Use short, clean voice references. Compatible dialogue modes accept up to three speakers; IndexTTS adds emotion controls. |
 | Songs with lyrics | [YuE2](modeltype:yue2), [MiniMax Music 3](modeltype:minimax_music3), [ACE-Step 1.5 XL](modeltype:ace_step_v1_5_xl) | YuE2 adds composition, cover and score workflows. MiniMax Music 3 generates songs from lyrics and a description. ACE-Step offers fast music generation with optional planning models. |
@@ -41,7 +42,8 @@ Model links below select a model when this guide is opened inside WanGP. When re
 | PBR textures for a mesh you already have | [SUPRA-Tex Texture](modeltype:supratex_texture), [Pixal3D Texture](modeltype:pixal3d_texture), [Hunyuan3D 2.1 Paint](modeltype:hunyuan3d_21_paint), [TRELLIS.2 Texture](modeltype:trellis2_texture) | Give the mesh and a picture of the same object; the same texturers run on gallery meshes from the late **Post Processing** tab. Pixal3D Texture also accepts a four-view turnaround. |
 | An untextured mesh or separate object parts | [TripoSG](modeltype:triposg), [PartCrafter](modeltype:partcrafter) | TripoSG produces one detailed shape; PartCrafter generates separate part meshes from the same image. |
 | A 3D scene from photos or video | [WorldMirror 2.0](modeltype:worldmirror_2), [MapAnything](modeltype:mapanything), [Depth Anything 3 Points](modeltype:da3_points) | Use overlapping views of a static scene. Choose Gaussian splats for viewing or point clouds with camera information for further work. |
-| Add fine detail to a coarse mesh | [Hi3D](modeltype:hi3d) | Refines a Hunyuan3D, TripoSG or TRELLIS.2 shape into high-resolution geometry from the same picture; texture it afterwards with Hunyuan3D or SUPRA-Tex, or chain all three in post-processing. |
+| A complete 3D mesh of a room or place from a few photos | [Grog3D Scene Completion](modeltype:grog3d) | One to sixteen photos or a video become a closed, optionally textured mesh to walk through; the parts no photo shows are invented. Non-commercial license. |
+| Add fine detail to a coarse mesh | [Hi3D](modeltype:hi3d), [Direct3D-V3](modeltype:direct3d_v3) | Refines a Hunyuan3D, TripoSG, TRELLIS.2 or Pixal3D shape into high-resolution geometry from the same picture; texture it afterwards with Hunyuan3D or SUPRA-Tex, or chain all three in post-processing. Direct3D-V3 also accepts a normal map of the picture for the finest relief. |
 | Split or animate an existing mesh | [GeoSAM2](modeltype:geosam2), [AnimateAnyMesh](modeltype:animate_any_mesh) | GeoSAM2 separates parts; AnimateAnyMesh creates a short animation from a motion description without a rig. |
 
 <a id="video-models"></a>
@@ -65,8 +67,6 @@ Acceleration choices have different trade-offs. **PDD** variants use a fixed eig
 **Veda Sparse** adds learned sparse attention to **[FL2VA 33B](modeltype:minimax_h3_fl2va_veda) / [Pruned 20B](modeltype:minimax_h3_fl2va_pruned_veda)** and **[Ref2VA 33B](modeltype:minimax_h3_ref2va_veda) / [Pruned 20B](modeltype:minimax_h3_ref2va_pruned_veda)**. It reuses the corresponding standard model's settings, LoRAs and step counts, with the largest speed benefits on longer or higher-resolution videos. It requires Triton and an NVIDIA GPU with compute capability 8.0 or newer. Sparse attention can change fine detail or motion, so compare results with the standard variant. Veda uses its own attention mode and runs without CUDA Graphs or transformer compilation.
 
 **[Viggle Animate](modeltype:viggle_animate) is an H3-derived character-replacement model.** Supply the original control video and one frame from it in which an image editor has replaced the character. Preserve that frame's pose, background, framing and dimensions. Viggle follows the original motion in a fixed three-step workflow, using sliding windows for longer footage. Its text generation prompt is ignored: express the change in the edited frame. Large pose changes, interacting characters and cuts are more challenging.
-
-**[P-H3-Image](modeltype:minimax_h3_image) is an H3-derived image model**, listed with H3 although it makes no video or audio. It generates a single image from text, or edits an image with up to eight input images, in eight steps, or in two to four steps with its pDMD accelerator profiles. It works best at 8 megapixels and is strongest at photorealism, film and editorial looks and graphic styles with short quoted text. It renders full, specific prompts much better than short requests, so write them out or use the optional **Write** button.
 
 The family also provides an audio-only **[H3 Voice Clone](modeltype:minimax_h3_tts_ref2va_pruned)** preset and **H3 Face Refiner** for finishing video; these are related H3 workflows, not separate model families.
 
@@ -118,6 +118,8 @@ Names such as FusioniX, FastWan, Lightning and Self-Forcing identify particular 
 
 **[Kandinsky 6 Pro Distilled 30B](modeltype:k6_pro_distill)** and **[Lite Distilled 3B](modeltype:k6_lite_distill)** generate video and a synchronized mono soundtrack from text or a start image. Pro offers greater capacity for detailed prompts; Lite is the smaller option. Both use ten distilled steps, without guidance or a negative prompt.
 
+**[Kandinsky 6 Pro PDD 30B](modeltype:k6_pro_pdd)** is NVIDIA FastGen's distillation of the full Pro model into eight steps. It works from text only (no start image), runs a little faster than Pro Distilled and needs the same memory.
+
 Start with **five seconds at 832×480 and 24 fps**. Longer clips, up to ten seconds, are possible but can lose consistency. Describe the scene, action, camera and sound; the optional Prompt Enhancer can help with Kandinsky's speech and audio tags. There is no end-image, supplied-audio or continuation workflow. Kandinsky 5 remains available separately.
 
 ### Other video families
@@ -155,6 +157,12 @@ The older 20B family remains useful:
 
 Selected 20B variants have Nunchaku checkpoints for supported hardware. Qwen 2.1 uses its own model and adapter formats: do not assume older Qwen Image LoRAs or VAEs are interchangeable.
 
+### H3
+
+**[MiniMax H3-Image 33B](modeltype:minimax_h3_image)** is MiniMax's image model on the H3 architecture. It generates a single image from text, or edits and combines up to 16 input images, in six steps without guidance. It works best around 16 megapixels and follows long, detailed descriptions much better than short requests: write them out or use the optional **Write** button, which produces the detailed captions and edit descriptions the model expects. **[H3-Image Pruned 20B](modeltype:minimax_h3_image_pruned)** is a smaller download that loads faster for nearly identical images. H3-Image shares the MiniMax H3 LoRA list: style, realism or character LoRAs made for the video models can carry over, often with a weaker or different effect, while LoRAs for video motion, control or fewer steps do not suit it.
+
+**[P-H3-Image](modeltype:minimax_p_h3_image)** is Pruna's image model derived from H3 FL2VA. It generates a single image from text, or edits an image with up to eight input images, in eight steps, or in two to four steps with its pDMD accelerator profiles. It works best at 8 megapixels and is strongest at photorealism, film and editorial looks and graphic styles with short quoted text. It also renders full, specific prompts much better than short requests. It shares the MiniMax H3 LoRA list.
+
 ### Ming Image
 
 **[Ming Image 0.1 Design](modeltype:ming_image_0_1_design)** generates posters, infographics and arranged layouts, or edits one reference image. Use a normal prompt or the structured JSON format for more precise layout direction. The visual **Prompt Helper** lets you position layers and edit their descriptions, colors and text. Optional RGBA output supports transparent designs.
@@ -190,6 +198,8 @@ Choose LoRAs and reference workflows for the exact Flux architecture and variant
 
 **[Ideogram 4](modeltype:ideogram4)** focuses on typography, layout and structured graphic design. Plain prompts work; its Magic Prompt and visual helper assist with the model's JSON layout format. **TurboTime** and **NF4** variants offer different speed or memory trade-offs.
 
+**[Ideogram 4.6](modeltype:ideogram4_6)** adds editing from one or more reference images to Ideogram's typography and layout strengths, in 12 steps without guidance and with a single transformer: about three times faster than Ideogram 4. Choose **Main Ref. Image** to edit a picture: the result takes its shape and, with Snapback on, keeps its untouched pixels exactly. Write edits as plain requests or as *instruction captions*: the Magic Prompt edit mode and the Prompt Helper's Edit Instruction mode write them for you. Its weights are under a non-commercial license.
+
 ### HiDream
 
 **[HiDream O1 Dev 2604](modeltype:hidream_o1_dev_2604)** supports text-to-image and reference-guided creation, with control-image and preview support. Full and other Dev checkpoints are also available. HiDream is independent of Ideogram and Flux; use its own model help and compatible settings.
@@ -202,6 +212,7 @@ Choose LoRAs and reference workflows for the exact Flux architecture and variant
 
 | Family or derived workflow | When to use it |
 | --- | --- |
+| **[dots.tts Edit 1.1](modeltype:dots_tts_edit) / [MeanFlow](modeltype:dots_tts_mf)** | For a change of emotion, choose Edit Recording, supply the clip and mark the words in its full transcript, e.g. `<emo type="happy" level="3">Welcome home!</emo>` Edit can also replace, insert or remove words. Check the timing before using the regenerated audio for lip sync. Both models clone a voice from a sample and plain text. MeanFlow uses four fixed steps. |
 | **[AuK](modeltype:auk) / [AuK Flash](modeltype:auk_flash)** | Generate speech from written instructions, clone a voice, edit spoken content, clean up a recording or separate speakers. Supply source audio for tasks that transform an existing recording, and describe what must stay unchanged. Flash is the fixed four-step option; Base allows more sampling control. |
 | **[Qwen3 TTS](modeltype:qwen3_tts_base)** | Base clones reference voices; Custom Voice uses its offered voices; Voice Design creates a voice from a description. Base supports one to three voice references for dialogue. |
 | **[IndexTTS 2](modeltype:index_tts2) / [2.5](modeltype:index_tts25)** | Voice cloning and expressive dialogue with text- or audio-guided emotion. Version 2.5 adds speech-speed control and pronunciation annotations, with support for Chinese, English, Japanese, Spanish and Arabic. |
@@ -269,12 +280,14 @@ Use one whole, uncropped object on a plain or transparent background, preferably
 | **[MapAnything](modeltype:mapanything)** | Photos and/or video frames, producing a merged point cloud with estimated camera poses and metric scale. Useful for reconstructing a scene from multiple viewpoints. |
 | **[Depth Anything 3 Points](modeltype:da3_points)** | Photos and/or video frames, producing a point cloud and cameras at relative scale. A lighter depth-based reconstruction choice when metric scale is unnecessary. |
 | **[MoGe-2](modeltype:moge2)** | One photo, producing a metric point cloud or a textured GLB of its visible surface. It creates a depth relief, not a complete object with reconstructed hidden sides. |
+| **[Grog3D Scene Completion](modeltype:grog3d)** | One to sixteen photos and/or video frames, producing one closed mesh of the whole scene, textured (PBR) or geometry only. Unlike the reconstructors above, it fills in what the views miss with plausible geometry and texture, so the result can be walked through; those parts are guesses, not the real place. Choose **Outdoor** for open scenes. Non-commercial research license. |
 
 Sharp, overlapping views with a moving camera and a static scene work best. Moving subjects, reflections and textureless surfaces are harder to reconstruct. More views and higher working resolution increase memory use and processing time. The text field names the scene; it does not alter the reconstruction.
 
 ### Refine, split and animate existing meshes
 
 - **[Hi3D](modeltype:hi3d)** refines a coarse mesh into high-resolution geometry from a picture of the same object: seams, buttons, scales and engravings that image-to-3D models only suggest. Use the **To Input Mesh** button of a Hunyuan3D Shape, TripoSG or TRELLIS.2 result together with its picture. **1024** gives a strong improvement in a few minutes on a fast GPU; **512** is quicker and **1536** adds the finest relief for about twice the time of 1024. The result keeps the input's position and scale but has no textures: texture it afterwards with [SUPRA-Tex Texture](modeltype:supratex_texture), [Pixal3D Texture](modeltype:pixal3d_texture), [Hunyuan3D 2.1 Paint](modeltype:hunyuan3d_21_paint) or [TRELLIS.2 Texture](modeltype:trellis2_texture), or select a Texturer in Hi3D's own Post Processing tab, keeping enough faces that the detail survives. Hi3D keeps the overall shape, so fix missing or merged parts in the coarse mesh first. Its detail goes to solid parts: thin sheets such as leaves, fabric or paper are finer than its grid, so where it would perforate or lose them it keeps the coarse mesh's surface there, without added relief.
+- **[Direct3D-V3](modeltype:direct3d_v3)** refines a coarse mesh in the same way, working directly on the shape's surface instead of a compressed representation, which brings out engravings, ornaments, armour trims and sharp edges. Give it the coarse mesh and the picture it was made from; for the finest relief, give it instead a **surface normal map** or a **white clay render** of that picture made with an image editor such as Qwen-Image 2.1 Turbo Edit, keeping the same viewpoint, framing and silhouette. **1024** (two stages) is the recommended level; **512** is quicker and **1536** adds a third, slower stage. **Max Surface Patches** bounds the memory a stage uses: a mesh that needs more is scaled down inside its grid, with a little less detail. The result keeps the input's position and scale and has no textures: texture it as above, with the original colour picture.
 
 **Pixal3D Multi-View Shape** builds a mesh from four equally framed eye-level images, spaced 90 degrees apart. Upload the front, right (camera on +X), back and left views in order, or upload one horizontal sheet of four square panels. Keep the object centred at the same scale. The **Pixal3D Native PBR** preset uses those same four views to colour the mesh, including visible markings on its back.
 
@@ -282,9 +295,9 @@ Sharp, overlapping views with a moving camera and a static scene work best. Movi
 
 #### 3D post-processing: refine and texture in one go
 
-The **Post Processing** tab of untextured mesh models (Hunyuan3D Shape, TripoSG, TRELLIS.2 Shape, Pixal3D, Hi3D) offers two 3D steps, run on each generated mesh with the generation's object image. Their **presets** choose ready-made combinations, for example *SUPRA-Tex PBR* or *Hi3D + SUPRA-Tex PBR*:
+The **Post Processing** tab of untextured mesh models (Hunyuan3D Shape, TripoSG, TRELLIS.2 Shape, Pixal3D, Hi3D, Direct3D-V3) offers two 3D steps, run on each generated mesh with the generation's object image. Their **presets** choose ready-made combinations, for example *SUPRA-Tex PBR* or *Hi3D + SUPRA-Tex PBR*:
 
-- **3D Refiner** (Hi3D): adds fine geometric detail first.
+- **3D Refiner** (Hi3D or Direct3D-V3): adds fine geometric detail first.
 - **Texturer**: then paints PBR textures. Choose a method for the available references:
   - **SUPRA-Tex** keeps the picture's colours, print and patterns on the visible side and completes the hidden side to match. The picture must line up with the mesh: the front or a three-quarter view, at most moderately from above (a steep top-down photo misplaces the colours). Its material stage is for non-commercial use only.
   - **Pixal3D Texture** uses one image or all four views of a turnaround to generate pixel-aligned materials.
@@ -324,6 +337,15 @@ For a new workflow:
 4. Test a short clip or moderate image resolution before increasing duration, batch size or references.
 5. Use sliding windows for supported long-video workflows, and tiling where the model exposes it. Look for seams or continuity changes when tuning these options.
 6. Add compatible LoRAs, controls and upsampling one feature at a time so their effects are easy to compare.
+
+### VAE Tiling
+
+The last step of a generation turns the result into pixels with the model's VAE; large pictures and frames can need several GB of VRAM there. **VAE Tiling** (Configuration > RAM/VRAM Management) sets the VRAM this step may use, the VAE itself included:
+
+- **Auto** (default): all the VRAM that other programs leave free when the generation starts. The fastest choice, but not a predictable one: with a browser or a game open, the same job can be cut into smaller tiles than the day before.
+- **Up to 3/4**, **1/2** or **1/3 of the VRAM**: a fixed share of your GPU, whatever else is running. The same job is always cut the same way. Choose a smaller share when other programs need VRAM, or if you see out of memory errors while decoding.
+
+WanGP estimates what each tile size needs at your resolution and picks the largest that fits. When the whole picture or frame fits, it is not tiled at all, which is both the fastest and free of any tile blending. Smaller tiles take longer, and very small ones can show slight differences where tiles meet. A few models still use fixed tile sizes. MiniMax H3 always works in 256-pixel tiles, the only size its video VAE handles; for it the setting decides how many tiles are decoded together: more at once is a little faster and needs more VRAM.
 
 INT8, FP8, GGUF, NVFP4, NF4 and Nunchaku are checkpoint/quantization choices, not separate creative model families. Availability, memory savings, speed and output can vary with the model, GPU and installed kernels. Follow the [installation guide](INSTALLATION.md) or [AMD guide](AMD-INSTALLATION.md) for hardware-specific setup.
 
