@@ -46,6 +46,7 @@ from shared.asyncio_utils import silence_proactor_connection_reset, use_selector
 use_selector_event_loop()
 silence_proactor_connection_reset()
 
+import asyncio
 try:
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
@@ -15741,10 +15742,13 @@ def n8n_generate_api(prompt, model_type="Wan2.1-T2V-1.3B", resolution="832x480",
             "video_length": int(video_length),
             "duration_seconds": duration_seconds,
             "pause_seconds": 0,
+            "world_output": ui_defaults.get("world_output", "world"),
             "batch_size": ui_defaults.get("batch_size", 1),
             "seed": -1,
             "force_fps": str(fps),
             "num_inference_steps": int(num_inference_steps),
+            "num_inference_steps2": ui_defaults.get("num_inference_steps2", 3),
+            "custom_sigmas": ui_defaults.get("custom_sigmas", ""),
             "guidance_scale": ui_defaults.get("guidance_scale", 5.0),
             "guidance2_scale": ui_defaults.get("guidance2_scale", 5.0),
             "guidance3_scale": ui_defaults.get("guidance3_scale", 5.0),
@@ -15779,6 +15783,7 @@ def n8n_generate_api(prompt, model_type="Wan2.1-T2V-1.3B", resolution="832x480",
             "frames_positions": [],
             "video_guide": video_guide,
             "video_guide2": None,
+            "video_guide3": None,
             "image_guide": None,
             "keep_frames_video_guide": "" if video_guide else "0",
             "denoising_strength": ui_defaults.get("denoising_strength", 0.75),
@@ -15794,6 +15799,7 @@ def n8n_generate_api(prompt, model_type="Wan2.1-T2V-1.3B", resolution="832x480",
             "mask_expand": 0,
             "audio_guide": audio_guide,
             "audio_guide2": audio_guide2,
+            "audio_guide3": None,
             "custom_guide": None,
             "audio_source": None,
             "replace_voice_method": "",
@@ -15838,7 +15844,9 @@ def n8n_generate_api(prompt, model_type="Wan2.1-T2V-1.3B", resolution="832x480",
             "min_frames_if_references": 0,
             "override_profile": -1,
             "override_attention": "",
+            "overrides": ui_defaults.get("overrides", ""),
             "attention_sparsity": ui_defaults.get("attention_sparsity", 0.0),
+            "sol3_tau": ui_defaults.get("sol3_tau", 0.8),
             "temperature": ui_defaults.get("temperature", 0.8),
             "custom_settings": custom_settings if custom_settings is not None else ui_defaults.get("custom_settings", None),
             "top_p": ui_defaults.get("top_p", 0.9),
@@ -15854,6 +15862,9 @@ def n8n_generate_api(prompt, model_type="Wan2.1-T2V-1.3B", resolution="832x480",
             "mode": "generate",
             "plugin_data": {},
             "spatial_upsampler_parameters": spatial_upsampler_parameters,
+            "spatial_postprocessing_parameters": spatial_upsampler_parameters if spatial_upsampler_parameters is not None else ui_defaults.get("spatial_postprocessing_parameters", None),
+            "temporal_postprocessing_parameters": ui_defaults.get("temporal_postprocessing_parameters", None),
+            "postprocessing_reference_images": ui_defaults.get("postprocessing_reference_images", None),
         }
         # Keep model-specific flags and all newer required settings from WanGP's defaults.
         for setting_name, setting_value in ui_defaults.items():
