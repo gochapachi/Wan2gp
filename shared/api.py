@@ -20,11 +20,14 @@ import time
 import uuid
 import zipfile
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from PIL import Image
 from shared.tinyvae.media import VideoPreview
+from shared.utils.generation_estimate import generation_status, left_text
+from shared.utils.generation_state import generation_clock
 
 from shared.utils.frame_scheduler import fit_video_length, normalize_output_frame_count
 from shared.utils.gallery_sources import GALLERY_SOURCES, gallery_state_defaults
@@ -482,6 +485,8 @@ class SessionJob:
         self._result: GenerationResult | None = None
         self._webui_manifest: list[dict[str, Any]] = []
         self._webui_on_submit = None
+        self.queue_placement = None
+        self.queue_admission = None
         self._webui_client_ids: tuple[str, ...] = ()
         self._webui_load_queue_token = ""
         self._webui_owner_call_id = ""
@@ -495,6 +500,8 @@ class SessionJob:
     def _set_result(self, result: GenerationResult) -> None:
         self._result = result
         self._done.set()
+        if self.queue_admission is not None:
+            self.queue_admission.set()
         self._webui_submission_or_done.set()
 
     def _set_webui_bridge(self, *, manifest: Sequence[dict[str, Any]], client_ids: Sequence[str], load_queue_token: str) -> None:
@@ -625,16 +632,21 @@ class WanGPSession:
         if name_patterns:
             records = [record for record in records if any(fnmatch.fnmatchcase(str(record.get("name", "") or "").casefold(), pattern) for pattern in name_patterns)]
         if query_text:
-            records = [
-                record for record in records
-                if query_text in " ".join(
-                    str(value or "").casefold()
-                    for value in (
-                        record.get("model_type"), record.get("name"), record.get("description"),
-                        record.get("metadata", {}).get("family"), record.get("metadata", {}).get("family_label"), record.get("metadata", {}).get("base_model_type"),
-                    )
-                )
-            ]
+            # A user may write H3-Image as H3 Image or h3_image. Keep version dots and literal description searches.
+            separators = re.compile(r"[\s_-]+")
+            name_query = separators.sub("", query_text)
+
+            def matches(record):
+                metadata = record.get("metadata", {})
+                names = (record.get("model_type"), record.get("name"), metadata.get("family"), metadata.get("family_label"), metadata.get("base_model_type"))
+                if query_text in str(record.get("description") or "").casefold():
+                    return True
+                folded = (str(name).casefold() for name in names if name)
+                if not name_query:  # a search for a literal "-" or "_"
+                    return any(query_text in name for name in folded)
+                return any(name_query in separators.sub("", name) for name in folded)
+
+            records = [record for record in records if matches(record)]
         if resolution is not None:
             selected = []
             for record in records:
@@ -645,6 +657,11 @@ class WanGPSession:
                     record["metadata"]["resolution_assessment"] = assessment
                     selected.append(record)
             records = selected
+        if hasattr(self, "_deepy_download_settings"):
+            from shared.deepy.model_downloads import for_session
+            access = for_session(self)
+            if access is not None:
+                records = [record for record in records if access.visible(record["model_type"])]
         offset = max(0, int(offset or 0))
         if limit is None:
             return records[offset:]
@@ -911,28 +928,38 @@ class WanGPSession:
         workspace_id = getattr(self, '_workspace_id', None)
         return workspace_gallery(gen, workspace_id) if workspace_id else gen
 
-    def list_queue(self) -> dict[str, Any]:
+    def list_queue(self, *, current_workspace=False) -> dict[str, Any]:
         """List all pending/running tasks in this session's generation queue, including UI tasks."""
         gen = self._state["gen"]
         with self._queue_lock():
             entries = []
-            for index, task in enumerate(gen.get("queue", [])):
+            for task in gen.get("queue", []):
+                if current_workspace and task.get("workspace_id") != getattr(self, "_workspace_id", None):
+                    continue
                 queue_id = task.setdefault("_api_queue_id", uuid.uuid4().hex)
                 params = self._get_task_settings(task)
                 running = gen.get("api_active_queue_task") is task
                 cancelling = running and bool(gen.get("abort", False))
                 entries.append({
-                    "queue_id": queue_id, "position": index + 1, "task_id": task.get("id"),
+                    "queue_id": queue_id, "position": len(entries) + 1, "task_id": task.get("id"),
                     **{key: task[key] for key in ('workspace_id', 'mcp_agent_id') if key in task},
                     "client_id": str(params.get("client_id", "") or ""),
                     "model_type": str(params.get("model_type", "") or ""),
                     "prompt": str(params.get("prompt", "") or "")[:320],
                     "status": "cancelling" if cancelling else "running" if running else "queued",
+                    **({"elapsed_s": round(generation_clock(gen) - task["_api_started_at"], 1)} if current_workspace and running and "_api_started_at" in task else {}),
                 })
+                if current_workspace and running and gen.get("progress_phase"):
+                    status = generation_status(gen, task)
+                    if status["phase"]:
+                        progress = entries[-1]["progress"] = {key: status[key] for key in ("phase", "done", "total", "unit") if key in status}
+                        progress.update({key: f"{status[key]}/{status[key + 's']}" for key in ("window", "output") if status[key + "s"] > 1})
+                        if status["left_phase_s"] is not None or status["left_task_s"] is not None:
+                            progress["time_left"] = left_text(status)
             running_count = sum(entry["status"] != "queued" for entry in entries)
             return {"tasks": entries, "total_count": len(entries), "queued_count": len(entries) - running_count, "running_count": running_count}
 
-    def cancel_queue_task(self, queue_id: str) -> dict[str, Any]:
+    def cancel_queue_task(self, queue_id: str, *, waiting_only=False) -> dict[str, Any]:
         """Cancel one task identified by list_queue(), leaving the rest of its batch queued."""
         if not isinstance(queue_id, str) or not queue_id.strip():
             raise ValueError("queue_id must be a non-empty ID returned by list_queue().")
@@ -943,12 +970,16 @@ class WanGPSession:
             if index is None:
                 raise KeyError(f"Unknown or finished queue_id: {queue_id}")
             task = queue[index]
-            task["_api_queue_cancel_requested"] = True
             running = gen.get("api_active_queue_task") is task
+            if waiting_only and (running or task.get("workspace_id") != getattr(self, "_workspace_id", None)):
+                raise ValueError("This task is no longer waiting in this workspace. Refresh list_queue.")
+            task["_api_queue_cancel_requested"] = True
             if running:
                 self._request_cancel_unlocked(self._ensure_runtime().module)
             else:
                 del queue[index]
+                if listener := gen.get("prime_task_listener"):
+                    listener.removed([task])
                 if self._use_webui_queue:
                     wgp = self._ensure_runtime().module
                     wgp.record_queue_error(self._state, [task], "Generation was cancelled", abort=True)
@@ -956,7 +987,9 @@ class WanGPSession:
                         gen["prompts_max"] = max(0, gen["prompts_max"] - 1)
                     # The UI autosave mirrors the live queue under the same lock.
                     wgp.global_queue_ref = queue[:]
-            return {"queue_id": queue_id, "status": "cancelling" if running else "cancelled"}
+        if self._use_webui_queue and not running and hasattr(wgp, "update_global_queue_ref"):
+            wgp.update_global_queue_ref(queue)  # also persist task-by-task queues outside the non-recursive queue lock
+        return {"queue_id": queue_id, "status": "cancelling" if running else "cancelled"}
 
     @property
     def active_job(self) -> SessionJob | None:
@@ -986,14 +1019,30 @@ class WanGPSession:
         }
 
     def _submit_tasks(self, tasks: list[dict[str, Any]], callbacks: object | None = None) -> SessionJob:
+        if reason := getattr(self, "_generation_refused", ""):  # a scheduled job without this permission
+            raise PermissionError(reason)
         with self._job_lock:
             # A suspended WebUI job remains active until its replacement passes queue validation.
             register_replacement = (getattr(self, "_gradio_webui_context", None) or {}).get("register_replacement")
+            placement = self._prime_queue.placement.get() if hasattr(self, "_prime_queue") else None
+            if register_replacement and hasattr(self, "_prime_queue"):
+                if not self._prime_queue.suspended:
+                    register_replacement = None
+                elif placement is None:
+                    placement = "next"  # only an explicit replace may take the destructive branch
+            if placement in ("append", "next") and register_replacement:
+                register_replacement = partial(register_replacement, placement=placement)
             if not self._webui_concurrent and register_replacement is None and self._active_job is not None and not self._active_job.done:
                 raise RuntimeError("WanGP session already has a generation in progress")
             job = SessionJob(self)
             self._bind_callbacks_to_job(job, callbacks)
             prepared_tasks = copy.deepcopy(tasks)
+            if hasattr(self, "_deepy_download_settings"):
+                from shared.deepy.model_downloads import for_session, prepare_task
+                access = for_session(self)
+                if access is not None:
+                    for task in prepared_tasks:
+                        prepare_task(task, access)
             from shared.utils.workspace_storage import capture_task
             for task in prepared_tasks:
                 if getattr(self, '_workspace_id', None):
@@ -1006,7 +1055,13 @@ class WanGPSession:
             client_ids = self._ensure_task_client_ids(prepared_tasks, priority=self._use_webui_queue and not self._webui_append)
             if self._use_webui_queue:
                 prepared_tasks, manifest, load_queue_token = self._prepare_webui_bridge(prepared_tasks)
+                if placement == "append":
+                    for task in manifest:
+                        task["params"]["priority"] = False
                 job._set_webui_bridge(manifest=manifest, client_ids=client_ids, load_queue_token=load_queue_token)
+                job.queue_placement = placement
+                if placement in ("next", "append"):
+                    job.queue_admission = threading.Event()
                 job._webui_on_submit = register_replacement
             thread = threading.Thread(
                 target=self._run_job,

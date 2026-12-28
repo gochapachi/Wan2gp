@@ -90,6 +90,20 @@ def store_rows_at(target, rows, counter, first, step):
     torch.autograd.graph.increment_version(target)
 
 
+@triton.jit
+def _store_columns_at(X, Y, COUNTER, FIRST, STEP, SX, SY, R, D: tl.constexpr, B: tl.constexpr):
+    start = FIRST + tl.load(COUNTER) * STEP
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    row, col = i // D, i % D
+    tl.store(Y + row * SY + start + col, tl.load(X + row * SX + col, row < R, 0), row < R)
+
+
+def store_columns_at(target, x, counter, first, step):
+    """The short, unquantized spans of a projection's column input in a head loop."""
+    _store_columns_at[(triton.cdiv(x.numel(), 1024),)](x, target, counter, first, step, x.stride(0), target.stride(0), x.shape[0], x.shape[1], 1024)
+    torch.autograd.graph.increment_version(target)
+
+
 _ADD_INTS = ["FIRST", "STEP", "SPAN", "LDY", "LDO", "ROWS", "D"]
 
 
@@ -97,7 +111,7 @@ _ADD_INTS = ["FIRST", "STEP", "SPAN", "LDY", "LDO", "ROWS", "D"]
 def _residual_add_at(Y, OUT, SCALE, COUNTER, FIRST, STEP, SPAN, LDY, LDO, ROWS, D, HAS_SCALE: tl.constexpr, R: tl.constexpr, B: tl.constexpr):
     """OUT's rows FIRST + counter * STEP + r += Y's rows r (times SCALE's vector, of their segment's row when SPAN > 0), each rounded in FP32
     then to OUT's dtype: PyTorch's add_ / addcmul_ (launched without FMA contraction: the product rounds before the sum, as theirs)."""
-    shift = FIRST + tl.load(COUNTER) * STEP
+    shift = FIRST if COUNTER is None else FIRST + tl.load(COUNTER) * STEP
     rows = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
     cols = tl.program_id(1) * B + tl.arange(0, B)
     valid = (rows < ROWS)[:, None] & (cols < D)[None, :]
@@ -116,6 +130,8 @@ def residual_add_at(target, y, scale, counter, first, step, span=0):
     width, size = y.shape[1], y.element_size()
     block = min(triton.next_power_of_2(width), max(16, 4096 // size))
     rows = max(1, min(64, 16384 // (block * size)))
+    if counter is None:
+        rows, block = 1, min(block, 512)
     _residual_add_at[(triton.cdiv(y.shape[0], rows), triton.cdiv(width, block))](y, target, y if scale is None else scale, counter, first, step, span, y.stride(0),
                                                                               target.stride(0), y.shape[0], width, scale is not None, rows, block, num_warps=4,
                                                                               enable_fp_fusion=False)

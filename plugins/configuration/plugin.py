@@ -1,4 +1,4 @@
-from postprocessing import memory as processor_memory
+from postprocessing import memory as processor_memory, selection as processor_selection
 from shared.kernels import fp8_backend, int8_backend, kernel_policy, triton_cache
 from shared import attention_kit, model_dropdowns
 from shared.attention import sagegp_ready, sparsegp_backend
@@ -11,6 +11,7 @@ import html
 import json
 import os
 from shared.utils.config_store import config_snapshot, update_config
+from shared.utils import camera_controls, download, queue_tasks
 from plugins.configuration import processor_menus
 from plugins.configuration.memory_tab import memory_tab
 from plugins.configuration.skills_tab import skills_tab
@@ -21,8 +22,9 @@ from shared.gradio.form_sync import GradioForm
 from shared.gradio.app_icons import icon as app_icon
 from shared.utils.form_sync import Saved
 from shared.deepy.config import DEEPY_VOICE_LANGUAGE_KEY, deepy_voice_language_choices, normalize_deepy_voice_language
-from shared.deepy.assets import WHISPER_MODEL_CHOICES, WHISPER_MODEL_KEY
+from shared.deepy.assets import LIVE_VOICE_MODEL_CHOICES, LIVE_VOICE_MODEL_KEY, WHISPER_MODEL_CHOICES, WHISPER_MODEL_KEY
 from shared.deepy.voice import VOICE_MODE_KEY, VOICE_MODE_CHOICES, voice_mode
+from shared.deepy import publications
 from shared.deepy.engine import get_or_create_assistant_session
 from shared.gradio import assistant_chat, gradio_queue_focus_patch, media_cache, model_output_filter, ui_studio
 from shared.gradio.hierarchy_selector import HierarchySelector
@@ -298,7 +300,6 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.request_global("boost")
         self.request_global("int8_kernels")
         self.request_global("fp8_kernels")
-        self.request_global("preload_model_policy")
         self.request_global("transformer_quantization")
         self.request_global("transformer_dtype_policy")
         self.request_global("transformer_types")
@@ -323,7 +324,6 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.request_global("generate_header")
         self.request_global("generate_dropdown_model_list")
         self.request_global("_get_dropdown_deps")
-        self.request_global("create_models_selector_hierarchy")
         self.request_global("get_unique_id")
         self.request_global("reset_prompt_enhancer")
         self.request_global("reset_prompt_enhancer_if_requested")
@@ -362,30 +362,6 @@ class ConfigTabPlugin(WAN2GPPlugin):
         with gr.Column():
             with gr.Tabs():
                 with gr.Tab("General"):
-                    with gr.Group():
-                        model_selection_label = "Selectable Generative Models: whole families, models with all their finetunes, or single finetunes (leave empty for all)"
-                        gr.HTML(
-                            f'<div class="configuration-action-row ckpt-selection-heading"><span>{model_selection_label}</span>'
-                            f'<button type="button" class="wangp-action-pill" data-app-route="plugin_model_manager" title="Open the Models Manager [Alt+M]">'
-                            f'{app_icon("models_manager")} <span>Manage Models &amp; Disk Space</span> <kbd>Alt+M</kbd></button></div>'
-                        )
-                        self.transformer_types_choices = HierarchySelector(
-                            hierarchy=self.create_models_selector_hierarchy(self.displayed_model_types),
-                            value=self.transformer_types,
-                            height=0,
-                            label=model_selection_label,
-                            show_label=False,
-                            display_mode="breadcrumb",
-                            sort_hierarchy=False,
-                            search_empty_label="No matching models",
-                            elem_classes=["block"],
-                            interactive=not self.args.lock_config,
-                        )
-                        self.show_all_model_filter_choice = gr.Checkbox(
-                            value=self.server_config.get(model_dropdowns.SHOW_ALL_MODEL_FILTER_CONFIG_KEY, False),
-                            label='Show "All" Model Filter',
-                            interactive=not self.args.lock_config,
-                        )
                     self.fit_canvas_choice = gr.Dropdown(
                         choices=[
                             ("Dimensions are Pixel Budget (preserves aspect ratio, may exceed dimensions)", 0),
@@ -403,9 +379,11 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         info="Tiny VAE modes use additional GPU memory and download a small decoder on first use. Unsupported models keep RGB previews; image generations show still images.",
                         interactive=not self.args.lock_config,
                     )
-                    self.preload_model_policy_choice = gr.CheckboxGroup(
-                        [("Preload Model on App Launch","P"), ("Preload Model on Switch", "S"), ("Unload Model when Queue is Done", "U")],
-                        value=self.preload_model_policy, label="Model Loading/Unloading Policy"
+                    self.camera_anti_flicker_choice = gr.Dropdown(
+                        choices=camera_controls.CHOICES, value=camera_controls.setting(self.server_config),
+                        label="Camera Anti-Flicker",
+                        info="Applies to supported realtime cameras. Disabled can help maintain 30 fps. If lights cause bands, choose the local power frequency. Device Default leaves the camera setting unchanged.",
+                        interactive=not self.args.lock_config,
                     )
                     self.clear_file_list_choice = gr.Dropdown(
                         choices=[("All", 0), ("Last media", 1), ("Last 5", 5), ("Last 10", 10), ("Last 20", 20), ("Last 30", 30)],
@@ -419,6 +397,12 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     self.display_stats_choice = gr.Dropdown(
                         choices=[("Disabled", 0), ("Enabled", 1)],
                         value=self.server_config.get("display_stats", 0), label="Display real-time RAM/VRAM stats (requires restart)"
+                    )
+                    self.show_offline_switch = gr.Dropdown(
+                        choices=[("Disabled", False), ("Enabled", True)],
+                        value=self.server_config.get("show_offline_switch", False), label="Show Online / Offline Switch",
+                        info="The switch controls new model and asset downloads for all windows until restart. Starting WanGP offline locks it to Offline.",
+                        interactive=not self.args.lock_config,
                     )
                     self.max_frames_multiplier_choice = gr.Dropdown(
                         choices=[("Default", 1), *[(f"x{multiplier}", multiplier) for multiplier in range(2, 21)]],
@@ -435,28 +419,32 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             value=self.server_config.get("enable_4k_resolutions", 0),
                             label="3K/4K+ Resolutions are available for all models"
                         )
-                    default_paths = self.fl.default_checkpoints_paths
-                    checkpoints_paths_text = "\n".join(self.server_config.get("checkpoints_paths", default_paths))
-                    self.checkpoints_paths_choice = gr.Textbox(
-                        label="Model Checkpoint Folders (One Path per Line. First is Default Download Path)",
-                        value=checkpoints_paths_text,
-                        lines=3,
-                        interactive=not self.args.lock_config
-                    )
-                    self.loras_root_choice = gr.Textbox(
-                        label="Loras Root Folder",
-                        value=self.server_config.get("loras_root", "loras"),
+                    self.save_queue_step_by_step_choice = gr.Dropdown(
+                        choices=[("When WanGP Closes (fastest)", 0), ("Task by Task (survives crashes)", 1)],
+                        value=int(bool(self.server_config.get(queue_tasks.CONFIG_KEY, 0))),
+                        label="Save the Queue",
+                        info="When WanGP Closes: the whole queue is saved once, in queue.zip, when WanGP closes; nothing is written while it runs, but a crash, a forced stop or a power cut loses the queue "
+                             "(a generation error is caught by the option below). Task by Task: each task is saved in its own file as soon as it is queued, and the file is deleted once the task is done, "
+                             "so the queue survives anything; the cost is a short delay whenever tasks are added or reordered, and media used by several tasks are stored once per task.",
                         interactive=not self.args.lock_config
                     )
                     self.save_queue_if_crash_choice = gr.Dropdown(
                         choices=[("Disabled", 0), ("Overwrite Last Error Queue", 1), ("Create a New Error Queue File", 2)],
                         value=self.server_config.get("save_queue_if_crash", 1),
                         label="Save Queue if Crash during Generation",
+                        info="When a generation fails, the queue it stopped is saved as an error queue that you can load again. When the queue is saved Task by Task, the error queue holds only the failed task "
+                             "(to retry or report it): the pending tasks stay in their files and reload at the next start.",
                         interactive=not self.args.lock_config
                     )
                     self.UI_theme_choice = gr.Dropdown(
                         choices=ui_studio.THEME_CHOICES,
                         value=self.server_config.get("UI_theme", "default"), label="UI Theme (requires restart)"
+                    )
+                    self.christmas_decorations = gr.Dropdown(
+                        choices=[("December Only", "december"), ("Always", "always"), ("Off", "off")],
+                        value=self.server_config.get("christmas_decorations", "december"), label="Christmas Decorations",
+                        info="Snow falls while WanGP is idle. When generation starts, only the flakes already on screen keep falling.",
+                        interactive=not self.args.lock_config,
                     )
                     self.floating_generate_button_choice = gr.Checkbox(
                         value=self.server_config.get("floating_generate_button", True),
@@ -481,6 +469,44 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         elem_id="deepy_voice_language_choice", interactive=not self.args.lock_config,
                     )
 
+                with gr.Tab("Models"):
+                    gr.HTML(
+                        '<div class="configuration-action-row ckpt-selection-heading">'
+                        '<button type="button" class="wangp-action-pill" data-app-route="plugin_model_manager" title="Open the Models Manager [Alt+M]">'
+                        f'{app_icon("models_manager")} <span>Manage Models &amp; Disk Space</span> <kbd>Alt+M</kbd></button></div>'
+                    )
+                    with gr.Group():
+                        self.transformer_types_choices = HierarchySelector(
+                            hierarchy=model_dropdowns.create_models_selector_hierarchy(self._get_dropdown_deps(), self.displayed_model_types, group_by_output=True),
+                            value=self.transformer_types,
+                            height=0,
+                            label="Selectable Generative Models: whole families, models with all their finetunes, or single finetunes (leave empty for all)",
+                            display_mode="breadcrumb",
+                            sort_hierarchy=False,
+                            search_empty_label="No matching models",
+                            elem_classes=["block"],
+                            interactive=not self.args.lock_config,
+                        )
+                        self.show_all_model_filter_choice = gr.Checkbox(
+                            value=self.server_config.get(model_dropdowns.SHOW_ALL_MODEL_FILTER_CONFIG_KEY, False),
+                            label='Show "All" Model Filter',
+                            interactive=not self.args.lock_config,
+                        )
+                    self.postprocessor_selectors = processor_menus.create_selectors(self.server_config, self.args.lock_config)
+                    default_paths = self.fl.default_checkpoints_paths
+                    checkpoints_paths_text = "\n".join(self.server_config.get("checkpoints_paths", default_paths))
+                    self.checkpoints_paths_choice = gr.Textbox(
+                        label="Model Checkpoint Folders (One Path per Line. First is Default Download Path)",
+                        value=checkpoints_paths_text,
+                        lines=3,
+                        interactive=not self.args.lock_config
+                    )
+                    self.loras_root_choice = gr.Textbox(
+                        label="Loras Root Folder",
+                        value=self.server_config.get("loras_root", "loras"),
+                        interactive=not self.args.lock_config
+                    )
+
                 with gr.Tab("Performance"):
                     self.attention_choice = gr.Dropdown(
                         choices=self.attention_modes_choices,
@@ -493,6 +519,10 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         visible=sagegp_ready or sparsegp_backend is not None,
                     )
                     self.quantization_choice = gr.Dropdown(choices=self.transformer_quantization_choices, value=self.transformer_quantization, label="Transformer Model Quantization (if available otherwise get the closest available)")
+                    from shared.utils import checkpoint_quantization as checkpoint_quant
+                    self.q4_choice = gr.Dropdown(choices=checkpoint_quant.Q4_CHOICES,
+                        value=self.server_config.get(checkpoint_quant.Q4_KEY, "auto"), label="Q4 Transformer Preference",
+                        info="Auto selects an available format for your GPU. Only applies to Q4 models.")
                     self.transformer_dtype_policy_choice = gr.Dropdown(choices=[("Auto (Best for Hardware)", ""), ("FP16", "fp16"), ("BF16", "bf16")], value=self.transformer_dtype_policy, label="Transformer Data Type (if available)")
                     self.mixed_precision_choice = gr.Dropdown(choices=[("16-bit only (less VRAM)", "0"), ("Mixed 16/32-bit (better quality)", "1")], value=self.server_config.get("mixed_precision", "0"), label="Transformer Engine Precision")
                     self.text_encoder_quantization_choice = gr.Dropdown(choices=self.text_encoder_quantization_choices, value=self.text_encoder_quantization, label="Text Encoder Quantization")
@@ -616,17 +646,19 @@ class ConfigTabPlugin(WAN2GPPlugin):
 
                 with gr.Tab("Extensions"):
                     self.postprocessor_preload_mode_choice, self.postprocessor_preload_choice = processor_memory.create_config_ui(gr, self.server_config, lock_config=self.args.lock_config)
-                    gr.Markdown("**Audio Postprocessors**")
-                    self.audio_processor_config_bindings = audio_processor_api.create_config_ui(gr, self.server_config, lock_config=self.args.lock_config)
+                    with gr.Column() as audio_config_group:
+                        gr.Markdown("**Audio Postprocessors**")
+                        self.audio_processor_config_bindings = audio_processor_api.create_config_ui(gr, self.server_config, lock_config=self.args.lock_config)
                     self.audio_processor_config_components = audio_processor_api.config_components(self.audio_processor_config_bindings)
                     with gr.Column() as temporal_config_group:
                         gr.Markdown("**Temporal Postprocessors**")
                         self.temporal_upsampler_config_bindings = temporal_upsampler_api.create_config_ui(gr, self.server_config, lock_config=self.args.lock_config)
-                    temporal_config_group.visible = bool(self.temporal_upsampler_config_bindings)
                     self.temporal_upsampler_config_components = temporal_upsampler_api.config_components(self.temporal_upsampler_config_bindings)
-                    gr.Markdown("**Spatial Upsamplers / Visual Refiners**")
-                    self.upsampler_config_bindings = upsampler_api.create_config_ui(gr, self.server_config, lock_config=self.args.lock_config)
+                    with gr.Column() as spatial_config_group:
+                        gr.Markdown("**Spatial Upsamplers / Visual Refiners**")
+                        self.upsampler_config_bindings = upsampler_api.create_config_ui(gr, self.server_config, lock_config=self.args.lock_config)
                     self.upsampler_config_components = upsampler_api.config_components(self.upsampler_config_bindings)
+                    processor_menus.bind_extensions(self, audio_config_group, temporal_config_group, spatial_config_group)
                     gr.Markdown("**Video Preprocessors**")
                     with gr.Tabs():
                         with gr.Tab("Mask Generator"):
@@ -645,7 +677,9 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     gr.Markdown("**Speech Recognition**")
                     with gr.Group():
                         self.whisper_model_choice = gr.Dropdown(choices=WHISPER_MODEL_CHOICES, value=self.server_config.get(WHISPER_MODEL_KEY, "auto"), interactive=not self.args.lock_config,
-                            label="Whisper Model (Deepy Voice Input and Transcriptions, Prompt Enhancer, Reference Transcripts and Speech Alignment of Audio Models)")
+                            label="Whisper Model (Deepy Transcriptions, Prompt Enhancer, Subtitles, Reference Transcripts and Speech Alignment of Audio Models)")
+                        self.live_voice_model_choice = gr.Dropdown(choices=LIVE_VOICE_MODEL_CHOICES, value=self.server_config.get(LIVE_VOICE_MODEL_KEY, "auto"), interactive=not self.args.lock_config,
+                            label="Live Voice Model (Microphone of Deepy and of the Prompts, Soulmancer)", elem_id="live_voice_model")
 
 
                 with gr.Tab("Deepy / Prompt Enhancer"):
@@ -732,6 +766,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     )
                     self.deepy_type_value = gr.HTML(value=deepy_type_default, elem_id="deepy_type_value")
                     llm_tabs_visible, deepy_loading_visible, expert_options_visible = local_llm_tabs_ui_state(enhancer_enabled_value, deepy_type_default != DEEPY_TYPE_DISABLED)
+                    self.deepy_llm_heading = gr.Markdown("### LLM Engine Configuration", visible=not deepy_remote_default)
                     with gr.Tabs(selected=next(tab for tab, visible in llm_tabs_visible.items() if visible), visible=not deepy_remote_default, elem_id="deepy_llm_tabs") as self.deepy_llm_tabs:
                         with gr.Tab("Context Window", id="context_window", visible=llm_tabs_visible["context_window"]) as self.deepy_context_tab:
                             self.deepy_context_tokens_choice = gr.Slider(
@@ -833,7 +868,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             )
                             self.deepy_kv_cache_exact_choice = gr.Dropdown(
                                 choices=[
-                                    ("First page + last 1024 tokens in INT8 (recommended)", "s1r1024"), ("First page + last 256 tokens in INT8", "s1r256"),
+                                    ("First page + last 1024 tokens in INT8 (recommended)", "s1r1024"),
+                                    ("First page + last 1024 tokens in INT8, also exact after rewinds (more RAM)", "s1r1024e"), ("First page + last 256 tokens in INT8", "s1r256"),
                                     ("Last 1024 tokens in INT8, no first page", "s0r1024"), ("None (uniform quantization)", "s0r0"),
                                 ],
                                 value=deepy_kv_cache_exact_default,
@@ -1059,11 +1095,12 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     )
                     self.workspace_storage_choice = gr.Radio(choices=[('Shared Output Folders', 'shared'), ('Dedicated Folder per Workspace', 'dedicated')], value=self.server_config.get('workspace_storage_mode', 'shared'), label='Default Storage for New Workspaces', info='Existing workspaces keep their storage mode. Convert them in the workspace manager. Dedicated workspaces use the Workspaces Root instead of the shared output folders below.')
                     self.workspaces_root_choice = gr.Textbox(label='Workspaces Root (requires restart)', value=self.server_config.get('workspaces_dir', 'workspaces'), info='Contains workspace JSON files and dedicated media folders. Move the complete existing root before changing this path. --workspaces-dir overrides this value.')
-                    gr.Markdown('### Shared Workspace Output Folders\nExisting shared workspaces keep using these folders, even when new workspaces use dedicated folders. To move an existing workspace, convert it in Workspace Manager; changing the default above does not move its media.')
-                    self.video_save_path_choice = gr.Textbox(label="Shared Video Output Folder (requires restart)", value=self.save_path)
-                    self.image_save_path_choice = gr.Textbox(label="Shared Image Output Folder (requires restart)", value=self.image_save_path)
-                    self.audio_save_path_choice = gr.Textbox(label="Shared Audio Output Folder (requires restart)", value=self.audio_save_path)
-                    self.mesh_save_path_choice = gr.Textbox(label="Shared 3D Output Folder (requires restart)", value=self.mesh_save_path)
+                    with gr.Accordion("Shared Workspace Output Folders", open=False):
+                        gr.Markdown("Existing shared workspaces keep using these folders. To move their media, convert the workspace in Workspace Manager.")
+                        self.video_save_path_choice = gr.Textbox(label="Shared Video Output Folder (requires restart)", value=self.save_path)
+                        self.image_save_path_choice = gr.Textbox(label="Shared Image Output Folder (requires restart)", value=self.image_save_path)
+                        self.audio_save_path_choice = gr.Textbox(label="Shared Audio Output Folder (requires restart)", value=self.audio_save_path)
+                        self.mesh_save_path_choice = gr.Textbox(label="Shared 3D Output Folder (requires restart)", value=self.mesh_save_path)
                     self.gradio_cache_cleanup_choice = media_cache.create_controls(self.server_config, self.state.value, locked=self.args.lock_config)
 
                 with gr.Tab("Notifications"):
@@ -1164,7 +1201,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 gr.update(visible=deepy_remote),
                 gr.update(visible=ENGINE_CODEX in active), gr.update(visible=ENGINE_CLAUDE in active), gr.update(visible=ENGINE_OPENCODE in active),
                 gr.update(value=enhancer_id, visible=False), gr.update(choices=quantization_choices, value=quantization_value, label=prompt_enhancer_quantization_label(enhancer_id), visible=quantization_visible and not deepy_remote),
-                gr.update(visible=qwen_local), gr.update(visible=not deepy_remote), *(gr.update(visible=visible) for visible in tabs.values()),
+                gr.update(visible=qwen_local), gr.update(visible=not deepy_remote), gr.update(visible=not deepy_remote),
+                *(gr.update(visible=visible) for visible in tabs.values()),
                 gr.update(visible=loading), gr.update(visible=loading), gr.update(visible=experts), gr.update(visible=experts), gr.update(visible=tabs["kv_cache"]),
                 gr.update(visible=deepy_enabled),
                 gr.update(visible=not deepy_remote and enhancer_id == QWEN4_35B_A3B_PROMPT_ENHANCER_ID),
@@ -1187,7 +1225,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
         remote_engine_outputs = [
             self.remote_llm_warning_md, self.remote_llm_auth_md, self.codex_config_ui.group, self.claude_config_ui.group, self.opencode_config_ui.group,
             self.enhancer_enabled_choice, self.enhancer_quantization_choice,
-            self.enhancer_speculative_row, self.deepy_llm_tabs, self.deepy_context_tab, self.deepy_ram_vram_tab, self.enhancer_sampling_tab, self.deepy_kv_cache_tab,
+            self.enhancer_speculative_row, self.deepy_llm_heading, self.deepy_llm_tabs,
+            self.deepy_context_tab, self.deepy_ram_vram_tab, self.enhancer_sampling_tab, self.deepy_kv_cache_tab,
             self.deepy_vram_mode_choice, self.deepy_reserved_ram_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_cpu_experts_choice, self.deepy_repetition_penalty_choice,
             self.deepy_options_group,
             self.deepy_qwen4_uncensored_choice, self.deepy_qwen38_uncensored_choice,
@@ -1222,11 +1261,11 @@ class ConfigTabPlugin(WAN2GPPlugin):
 
         inputs = [
             self.state,
-            self.transformer_types_choices, self.show_all_model_filter_choice, self.fit_canvas_choice,
-            self.attention_choice, self.sage2_first_step_precise_choice, self.generation_preview_choice, self.preload_model_policy_choice, self.clear_file_list_choice, self.multi_prompts_gen_type_choice, self.keep_intermediate_sliding_windows_choice,
-            self.display_stats_choice, self.max_frames_multiplier_choice, self.keep_resolution_on_model_switch_choice, self.enable_4k_resolutions_choice, self.checkpoints_paths_choice, self.loras_root_choice, self.save_queue_if_crash_choice,
-            self.UI_theme_choice, self.floating_generate_button_choice, self.queue_color_scheme_choice, self.process_queues_when_browser_unfocused_choice, self.prevent_power_throttling_choice, self.compute_cache_choice, self.compute_cache_path_choice,
-            self.quantization_choice, self.transformer_dtype_policy_choice, self.mixed_precision_choice,
+            self.transformer_types_choices, self.show_all_model_filter_choice, *self.postprocessor_selectors, self.fit_canvas_choice,
+            self.attention_choice, self.sage2_first_step_precise_choice, self.generation_preview_choice, self.camera_anti_flicker_choice, self.clear_file_list_choice, self.multi_prompts_gen_type_choice, self.keep_intermediate_sliding_windows_choice,
+            self.display_stats_choice, self.show_offline_switch, self.max_frames_multiplier_choice, self.keep_resolution_on_model_switch_choice, self.enable_4k_resolutions_choice, self.checkpoints_paths_choice, self.loras_root_choice, self.save_queue_if_crash_choice, self.save_queue_step_by_step_choice,
+            self.UI_theme_choice, self.christmas_decorations, self.floating_generate_button_choice, self.queue_color_scheme_choice, self.process_queues_when_browser_unfocused_choice, self.prevent_power_throttling_choice, self.compute_cache_choice, self.compute_cache_path_choice,
+            self.quantization_choice, self.q4_choice, self.transformer_dtype_policy_choice, self.mixed_precision_choice,
             self.text_encoder_quantization_choice, self.compile_choice,
             self.depth_anything_v2_variant_choice,
             self.vae_config_choice, self.boost_choice, self.int8_kernels_choice, self.fp8_kernels_choice, self.kernel_precision_choice, self.inputs_chunker_choice,
@@ -1240,7 +1279,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             *self.opencode_config_ui.save_components,
             self.enhancer_enabled_choice, self.enhancer_quantization_choice, self.enhancer_speculative_decoding_choice, self.enhancer_speculative_tokens_choice, self.enhancer_mode_choice,
             self.prompt_enhancer_temperature_choice, self.prompt_enhancer_top_p_choice, self.prompt_enhancer_randomize_seed_choice,
-            self.matanyone_version_choice, self.whisper_model_choice, self.background_removal_model_choice,
+            self.matanyone_version_choice, self.whisper_model_choice, self.live_voice_model_choice, self.background_removal_model_choice,
             self.deepy_type_choice, self.deepy_vram_mode_choice, self.deepy_reserved_ram_choice, self.deepy_voice_language_choice, self.voice_mode_choice, self.deepy_allow_read_file_system_choice, self.deepy_file_system_paths_choice, self.deepy_read_everywhere_choice,
             self.deepy_context_tokens_choice, self.deepy_kv_cache_quantization_choice, self.deepy_kv_cache_exact_choice, self.deepy_compaction_type_choice, self.deepy_repetition_penalty_choice, self.deepy_kept_kv_caches_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_cpu_experts_choice, self.deepy_qwen4_uncensored_choice, self.deepy_qwen38_uncensored_choice, self.deepy_fast_context_reading_choice, self.deepy_zero_custom_system_prompt_choice, self.deepy_prime_custom_system_prompt_choice, self.deepy_prime_mcp_servers_choice, self.deepy_mcp_auto_discover_paths_choice, self.deepy_python_sandbox_choice, self.python_apps_choice, self.deepy_web_search_choice, self.deepy_shared_memory_choice, self.deepy_advanced_transcription_choice, self.deepy_transcription_terms_choice, self.civitai_api_key_choice, self.civitai_api_key_secure_choice, self.huggingface_token_choice, self.huggingface_token_secure_choice,
             self.video_container_choice, self.video_output_codec_choice, self.video_hardware_encoding_choice, self.background_video_save_choice, self.rgba_video_output_choice, self.hdr_video_crf_choice, self.image_output_codec_choice, self.audio_output_codec_choice, self.audio_stand_alone_output_codec_choice,
@@ -1263,6 +1302,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                        and all(component in form_components for component in event.inputs)
                        and all(kind in ('input', 'change') for _, kind in event.targets)]
         self.synced_form = GradioForm(self.state.value.service.forms, 'configuration', form_components, view_events=view_events)
+        # Use the saved choice on every page, even when the local form has unsaved edits.
+        self.synced_form.remote.change(fn=None, inputs=[self.synced_form.remote], js=f"snapshot => window.WanGPAppBar?.christmas(JSON.parse(snapshot).values[{self.christmas_decorations._id}])")
         processor_menus.bind(self, self.synced_form.baseline.change)
         self.synced_form.baseline.change(fn=None, js=SHOW_LLM_TAB_JS)
         saved = self.synced_form.bind_save(
@@ -1281,6 +1322,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 self.assistant_chat_event,
             ]
         )
+        saved.then(fn=None, js="() => window.WanGPAppBar?.update()")  # Deepy Jobs follows Deepy's type
         # Server-side follow-ups chain on the saved step: Gradio fires no .then after the script-only step below.
         # App Development (Advanced) shows or hides the Apps gallery.
         saved.then(lambda: gr.update(visible=python_apps_level() != "off"), outputs=[self.apps_gallery_tab], show_progress="hidden", queue=False)
@@ -1351,11 +1393,11 @@ class ConfigTabPlugin(WAN2GPPlugin):
             fixed_args = args
 
         (
-            transformer_types_choices, show_all_model_filter_choice, fit_canvas_choice,
-            attention_choice, sage2_first_step_precise_choice, generation_preview_choice, preload_model_policy_choice, clear_file_list_choice, multi_prompts_gen_type_choice, keep_intermediate_sliding_windows_choice,
-            display_stats_choice, max_frames_multiplier_choice, keep_resolution_on_model_switch_choice, enable_4k_resolutions_choice, checkpoints_paths_choice, loras_root_choice, save_queue_if_crash_choice,
-            UI_theme_choice, floating_generate_button_choice, queue_color_scheme_choice, process_queues_when_browser_unfocused_choice, prevent_power_throttling_choice, compute_cache_choice, compute_cache_path_choice,
-            quantization_choice, transformer_dtype_policy_choice, mixed_precision_choice,
+            transformer_types_choices, show_all_model_filter_choice, video_processors, image_video_processors, audio_processors, mesh_refiners, mesh_texturers, fit_canvas_choice,
+            attention_choice, sage2_first_step_precise_choice, generation_preview_choice, camera_anti_flicker_choice, clear_file_list_choice, multi_prompts_gen_type_choice, keep_intermediate_sliding_windows_choice,
+            display_stats_choice, show_offline_switch, max_frames_multiplier_choice, keep_resolution_on_model_switch_choice, enable_4k_resolutions_choice, checkpoints_paths_choice, loras_root_choice, save_queue_if_crash_choice, save_queue_step_by_step_choice,
+            UI_theme_choice, christmas_decorations, floating_generate_button_choice, queue_color_scheme_choice, process_queues_when_browser_unfocused_choice, prevent_power_throttling_choice, compute_cache_choice, compute_cache_path_choice,
+            quantization_choice, q4_choice, transformer_dtype_policy_choice, mixed_precision_choice,
             text_encoder_quantization_choice, compile_choice,
             depth_anything_v2_variant_choice,
             vae_config_choice, boost_choice, int8_kernels_choice, fp8_kernels_choice, kernel_precision_choice, inputs_chunker_choice,
@@ -1369,7 +1411,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             opencode_executable_choice, opencode_base_url_choice, opencode_provider_choice, opencode_model_choice, opencode_reasoning_effort_choice, opencode_config_choice,
             enhancer_enabled_choice, enhancer_quantization_choice, enhancer_speculative_decoding_choice, enhancer_speculative_tokens_choice, enhancer_mode_choice,
             prompt_enhancer_temperature_choice, prompt_enhancer_top_p_choice, prompt_enhancer_randomize_seed_choice,
-            matanyone_version_choice, whisper_model_choice, background_removal_model_choice,
+            matanyone_version_choice, whisper_model_choice, live_voice_model_choice, background_removal_model_choice,
             deepy_type_choice, deepy_vram_mode_choice, deepy_reserved_ram_choice, deepy_voice_language_choice, voice_mode_choice, deepy_allow_read_file_system_choice, deepy_file_system_paths_choice, deepy_read_everywhere_choice,
             deepy_context_tokens_choice, deepy_kv_cache_quantization_choice, deepy_kv_cache_exact_choice, deepy_compaction_type_choice, deepy_repetition_penalty_choice, deepy_kept_kv_caches_choice, deepy_route_tail_skip_choice, deepy_fast_cpu_experts_choice, deepy_qwen4_uncensored_choice, deepy_qwen38_uncensored_choice, deepy_fast_context_reading_choice, deepy_zero_custom_system_prompt_choice, deepy_prime_custom_system_prompt_choice, deepy_prime_mcp_servers_choice, deepy_mcp_auto_discover_paths_choice, deepy_python_sandbox_choice, python_apps_choice, deepy_web_search_choice, deepy_shared_memory_choice, deepy_advanced_transcription_choice, deepy_transcription_terms_choice, civitai_api_key_choice, civitai_api_key_secure_choice, huggingface_token_choice, huggingface_token_secure_choice,
             video_container_choice, video_output_codec_choice, video_hardware_encoding_choice, background_video_save_choice, rgba_video_output_choice, hdr_video_crf_choice, image_output_codec_choice, audio_output_codec_choice, audio_stand_alone_output_codec_choice,
@@ -1495,8 +1537,10 @@ class ConfigTabPlugin(WAN2GPPlugin):
         new_server_config.update({
             "attention_mode": attention_choice, "sage2_first_step_precise": sage2_first_step_precise_choice,
             "transformer_types": transformer_types_choices,
+            processor_selection.CONFIG_KEY: processor_selection.config_values(video_processors, image_video_processors, audio_processors, mesh_refiners, mesh_texturers),
             model_dropdowns.SHOW_ALL_MODEL_FILTER_CONFIG_KEY: show_all_model_filter_choice,
             "generation_preview": generation_preview_choice,
+            camera_controls.CONFIG_KEY: camera_anti_flicker_choice,
             "text_encoder_quantization": text_encoder_quantization_choice, "save_path": save_path_choice,
             "image_save_path": image_save_path_choice, "audio_save_path": audio_save_path_choice, "mesh_save_path": mesh_save_path_choice,
             media_cache.CONFIG_KEY: gradio_cache_cleanup_choice,
@@ -1510,11 +1554,12 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "llm_cpu_compute": llm_cpu_compute_choice,
             "vae_config": vae_config_choice,
             "mixed_precision": mixed_precision_choice, "metadata_type": metadata_choice,
-            "transformer_quantization": quantization_choice, "transformer_dtype_policy": transformer_dtype_policy_choice,
+            "transformer_quantization": quantization_choice, "q4_preference": q4_choice, "transformer_dtype_policy": transformer_dtype_policy_choice,
             "boost": boost_choice, "int8_kernels": int8_kernels_choice, "fp8_kernels": fp8_kernels_choice, "kernel_precision": kernel_precision_choice, "inputs_chunker": inputs_chunker_choice, "clear_file_list": clear_file_list_choice,
             "multi_prompts_gen_type": prompt_parser.normalize_multi_prompts_mode(multi_prompts_gen_type_choice, default=prompt_parser.DEFAULT_MULTI_PROMPTS_MODE),
             "keep_intermediate_sliding_windows": keep_intermediate_sliding_windows_choice,
-            "preload_model_policy": preload_model_policy_choice, "UI_theme": UI_theme_choice,
+            "UI_theme": UI_theme_choice,
+            "christmas_decorations": christmas_decorations,
             "floating_generate_button": floating_generate_button_choice,
             "fit_canvas": fit_canvas_choice,
             LLM_CONFIG_KEY: llm_config_choice,
@@ -1522,6 +1567,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "matanyone_version": matanyone_version_choice,
             REMBG_MODEL_KEY: background_removal_model_choice,
             WHISPER_MODEL_KEY: whisper_model_choice,
+            LIVE_VOICE_MODEL_KEY: live_voice_model_choice,
             DEEPY_ENABLED_KEY: normalize_deepy_enabled(deepy_enabled_choice),
             DEEPY_TYPE_KEY: normalize_deepy_type(deepy_type_choice),
             DEEPY_VOICE_LANGUAGE_KEY: normalize_deepy_voice_language(deepy_voice_language_choice),
@@ -1530,7 +1576,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "notification_sound_enabled": notification_sound_enabled_choice,
             "notification_sound_volume": notification_sound_volume_choice,
             **notification_config_update,
-            "max_frames_multiplier": max_frames_multiplier_choice, "display_stats": display_stats_choice,
+            "max_frames_multiplier": max_frames_multiplier_choice, "display_stats": display_stats_choice, "show_offline_switch": show_offline_switch,
             "keep_resolution_on_model_switch": keep_resolution_on_model_switch_choice,
             "enable_4k_resolutions": enable_4k_resolutions_choice,
             "max_reserved_loras": max_reserved_loras_choice, "keep_loras_loaded": keep_loras_loaded_choice, "direct_checkpoint_reads": direct_checkpoint_reads_choice, "keep_models_loaded": bool(keep_models_loaded_choice),
@@ -1543,6 +1589,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "checkpoints_paths": checkpoints_paths,
             "loras_root": loras_root_choice,
             "save_queue_if_crash": save_queue_if_crash_choice,
+            queue_tasks.CONFIG_KEY: int(save_queue_step_by_step_choice),
             "queue_color_scheme": queue_color_scheme_choice,
             gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY: process_queues_when_browser_unfocused_choice,
             "prevent_power_throttling": prevent_power_throttling_choice,
@@ -1636,6 +1683,10 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 raise gr.Error(str(exc)) from exc
         removed = old_server_config.keys() - new_server_config.keys()
         update_config(self.server_config, self.server_config_filename, updates, remove=removed)
+        if camera_controls.CONFIG_KEY in updates:
+            camera_controls.refresh(self.server_config)
+        if "show_offline_switch" in updates:
+            self.state.value.service.publish("download_mode", download.download_mode(self.server_config))
         if VOICE_MODE_KEY in updates:
             self.state.value.service.publish("voice_config", {"mode": voice_mode(self.server_config)})
         if 'clear_file_list' in updates:
@@ -1648,20 +1699,22 @@ class ConfigTabPlugin(WAN2GPPlugin):
         changes = list(updates)
 
         no_reload_keys = [
+            camera_controls.CONFIG_KEY,
             model_dropdowns.SHOW_ALL_MODEL_FILTER_CONFIG_KEY, model_dropdowns.MODEL_OUTPUT_FILTER_CONFIG_KEY,
             processor_memory.MODE_KEY, processor_memory.PRELOAD_KEY,
             'workspace_storage_mode', 'workspaces_dir', 'mcp_workspace_mode', 'mcp_port', 'mcp_webui', 'mcp_workspace_visibility', 'mcp_visual_inspection',
             VOICE_MODE_KEY,
             DEEPY_VOICE_LANGUAGE_KEY,
+            LIVE_VOICE_MODEL_KEY,
             "attention_mode", "sage2_first_step_precise", "vae_config", "boost", "int8_kernels", "fp8_kernels", "kernel_precision", "inputs_chunker", "save_path", "image_save_path", "audio_save_path", "mesh_save_path",
             "metadata_type", "clear_file_list", "multi_prompts_gen_type", "keep_intermediate_sliding_windows", "fit_canvas", "depth_anything_v2_variant",
-            "notification_sound_enabled", "notification_sound_volume", *notifications.CONFIG_KEYS, "audio_processors", "temporal_upsamplers", "spatial_upsamplers", "matanyone_version", REMBG_MODEL_KEY,
+            "notification_sound_enabled", "notification_sound_volume", *notifications.CONFIG_KEYS, *processor_menus.CONFIG_KEYS, "matanyone_version", REMBG_MODEL_KEY,
             "prompt_enhancer_temperature", "prompt_enhancer_top_p", "prompt_enhancer_randomize_seed", "prompt_enhancer_quantization", PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, "enhancer_mode",
             DEEPY_ENABLED_KEY, DEEPY_TYPE_KEY, DEEPY_VRAM_MODE_KEY, DEEPY_RESERVED_RAM_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, DEEPY_FAST_CPU_EXPERTS_KEY, DEEPY_QWEN4_UNCENSORED_KEY, DEEPY_QWEN38_UNCENSORED_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_THINKING_KEY, DEEPY_REPETITION_PENALTY_KEY, DEEPY_KEPT_KV_CACHES_KEY, DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, PYTHON_APPS_KEY, DEEPY_ADVANCED_TRANSCRIPTION_KEY, DEEPY_TRANSCRIPTION_TERMS_KEY, DEEPY_SHARED_MEMORY_KEY,
             LLM_CONFIG_KEY,
-            "max_frames_multiplier", "display_stats", "keep_resolution_on_model_switch", "enable_4k_resolutions", "max_reserved_loras", "keep_loras_loaded", "direct_checkpoint_reads", "video_output_codec", "video_hardware_encoding", "background_video_save", "hdr_video_crf", "video_container",
-            "embed_source_images", "image_output_codec", "audio_output_codec", "audio_stand_alone_output_codec", "checkpoints_paths", "loras_root", "save_queue_if_crash",
-            "UI_theme", "floating_generate_button", "queue_color_scheme", gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY, "prevent_power_throttling",
+            "max_frames_multiplier", "display_stats", "show_offline_switch", "keep_resolution_on_model_switch", "enable_4k_resolutions", "max_reserved_loras", "keep_loras_loaded", "direct_checkpoint_reads", "video_output_codec", "video_hardware_encoding", "background_video_save", "hdr_video_crf", "video_container",
+            "embed_source_images", "image_output_codec", "audio_output_codec", "audio_stand_alone_output_codec", "checkpoints_paths", "loras_root", "save_queue_if_crash", queue_tasks.CONFIG_KEY,
+            "UI_theme", "christmas_decorations", "floating_generate_button", "queue_color_scheme", gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY, "prevent_power_throttling",
             COMPUTE_CACHE_KEY, COMPUTE_CACHE_PATH_KEY, media_cache.CONFIG_KEY,
         ]
 
@@ -1683,11 +1736,12 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.set_global("image_save_path", new_server_config["image_save_path"])
         self.set_global("audio_save_path", new_server_config["audio_save_path"])
         self.set_global("mesh_save_path", new_server_config["mesh_save_path"])
-        self.set_global("preload_model_policy", new_server_config["preload_model_policy"])
         self.set_global("transformer_quantization", new_server_config["transformer_quantization"])
         self.set_global("transformer_dtype_policy", new_server_config["transformer_dtype_policy"])
         self.set_global("transformer_types", new_server_config["transformer_types"])
         set_deepy_runtime_config(self.server_config, self.server_config_filename)
+        if DEEPY_TYPE_KEY in changes or DEEPY_ENABLED_KEY in changes:
+            publications.changed()  # every open page shows or hides its button
         if needs_reload: self.set_global("reload_needed", True)
 
         enhancer_runtime_changed = LLM_CONFIG_KEY in changes or "enhancer_enabled" in changes or "prompt_enhancer_quantization" in changes or DEEPY_KV_CACHE_QUANTIZATION_KEY in changes or DEEPY_ROUTE_TAIL_SKIP_KEY in changes or DEEPY_FAST_CPU_EXPERTS_KEY in changes or DEEPY_QWEN4_UNCENSORED_KEY in changes or DEEPY_QWEN38_UNCENSORED_KEY in changes or DEEPY_FAST_CONTEXT_READING_KEY in changes or DEEPY_ENABLED_KEY in changes or DEEPY_VRAM_MODE_KEY in changes
