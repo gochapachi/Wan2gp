@@ -31,6 +31,59 @@ def checkpoint():
         callback()
 
 
+_block_queue = ContextVar("mmgp_block_queue", default=None)
+
+
+class _BlockQueue:
+    """Keep up to two groups of work in flight on a serial compute stream."""
+
+    def __init__(self, checkpoint, seconds):
+        self.checkpoint = checkpoint
+        self.group_ms = seconds * 1000 / 2
+        self.stream = None
+
+    def before(self, model, rows):
+        stream = torch.cuda.current_stream()
+        if self.stream != stream.cuda_stream:
+            self.stream = stream.cuda_stream
+            self.start, self.middle, self.end = (torch.cuda.Event(enable_timing=True, blocking=True) for _ in range(3))
+            self.middle.record(stream)
+            self.previous = self.count = 0
+            self.current = 1
+        else:
+            changed = model != self.model or rows != self.rows
+            if changed or self.count >= self.current:
+                self.advance(stream, changed)
+        self.model, self.rows = model, rows
+        self.count += 1
+        self.checkpoint()  # a request may have arrived during the wait
+
+    def advance(self, stream, changed):
+        # Wait on the host for the older group only. The newer group and its prefetch can keep running.
+        self.end.record(stream)
+        target = 1
+        if self.previous:
+            self.middle.synchronize()
+            if self.same_size and not changed:
+                ms = self.start.elapsed_time(self.middle) / self.previous
+                # Grow gradually. Even a single block can exceed the time budget.
+                target = max(1, min(2 * self.current, int(self.group_ms / max(ms, 0.001))))
+        self.start, self.middle, self.end = self.middle, self.end, self.start
+        # A new resolution or model needs fresh timing samples. Keep fencing the work already submitted.
+        self.same_size = not changed
+        self.previous, self.count, self.current = self.count, 0, target
+
+
+@contextmanager
+def pace_blocks(checkpoint, seconds=1.0):
+    """Call checkpoint before each managed tower block and limit queued GPU time to an approximate target."""
+    token = _block_queue.set(_BlockQueue(checkpoint, seconds))
+    try:
+        yield
+    finally:
+        _block_queue.reset(token)
+
+
 _release_callbacks = weakref.WeakKeyDictionary()  # module -> callbacks run when its offload object is released (on_release)
 
 
@@ -180,10 +233,19 @@ def unused(*modules):
         module._mm_unused = True
 
 
-def prefer_towers(model, *names):
+def prefer_towers(model, *names, startup=()):
     """Prefer repeatedly used towers over occasional ones when keeping blocks in VRAM. Pass ModuleList paths in decreasing
-    order of reuse before profiling. A pass of the first tower is the unit of measurement for dynamic preload."""
+    order of reuse before profiling. A pass of the first tower is the unit of measurement for dynamic preload.
+
+    startup names secondary towers that can run before that first pass. Their first block can open a separate
+    measurement on load so individual blocks can capture immediately without changing the order of residency.
+    The primary tower still measures each of its own passes. Declare only towers visited via their block hooks.
+    """
+    startup = (startup,) if isinstance(startup, str) else tuple(startup)
+    if any(name not in names[1:] for name in startup):
+        raise ValueError("A startup tower must be a secondary tower in the preload preference order.")
     model._preload_towers = tuple(name + "." for name in names)
+    model._preload_startup_towers = tuple(name + "." for name in startup)
 
 
 def restore_towers(model, *names):
@@ -204,6 +266,18 @@ def next_block(block, following):
     offload profile for a fixed order (a tower always followed by another), or before the pass for an order that changes."""
     # a weak reference: no submodule (no parameters, no state dict entry), and no reference between modules that would delay their release
     block.__dict__["_mm_next_block"] = None if following is None else weakref.ref(following)
+
+
+def finish_pass(module):
+    """Stop measuring a finished model before a separate phase such as streaming VAE decode.
+    Call outside capture, after the last block and before the next phase allocates. No weights
+    are unloaded. A model without an active automatic preload cycle needs no action.
+    """
+    owner = _owner(module)
+    if owner is not None:
+        manager, model_id = owner
+        if manager.auto_preload is not None:
+            manager.auto_preload.finish_pass(model_id)
 
 
 def ensure_loaded(module):
@@ -267,21 +341,29 @@ def prefetch(*modules):
         manager.prefetch_models(model_ids)
 
 
-def unload(module):
-    """Unload only the managed model owning module, leaving its co-tenants and profile in place."""
+def unload(module, *, collect=True):
+    """Unload only the managed model owning module, leaving its co-tenants and profile in place.
+
+    For frequent handoffs with no GPU tensors held in reference cycles, collect=False skips the
+    explicit cycle scan. Synchronization, weight release and allocator cleanup still run.
+    """
     owner = _owner(module)
     if owner is not None:
         manager, model_id = owner
         with manager.park_lock:
             if model_id in manager.active_models_ids:
-                manager.unload_all(keep=tuple(name for name in manager.models if name != model_id))
+                manager.unload_all(keep=tuple(name for name in manager.models if name != model_id), collect=collect)
 
 
-def state_stream(module, name="state"):
-    """An explicitly scheduled stream of differently shaped producer/consumer records using the KV state ring's transfers."""
+def state_stream(module, name="state", *, pageable=False):
+    """Explicitly scheduled producer/consumer records using the KV state ring's transfers.
+
+    With pageable=True only the shared transfer rings use reserved RAM. The records stay
+    in pageable RAM and transfer synchronously if the rings do not fit the budget.
+    """
     from .state_ring import TensorStateStream
     owner = _owner(module)
-    return TensorStateStream(execution_device(module), owner[0] if owner else None, name)
+    return TensorStateStream(execution_device(module), owner[0] if owner else None, name, pageable=pageable)
 
 
 def state_ring(blocks, name="state", resident=False, minimal=False):
@@ -293,8 +375,8 @@ def state_ring(blocks, name="state", resident=False, minimal=False):
     ahead through MMGP's staging ring with their blocks): each block's forward fetches its state. The model calls store(block, tensors) once per block, and release() at the end.
     resident: blocks whose weights MMGP keeps in VRAM may keep their state there too, in the room their preload leaves (see mmgp.state_ring;
     the model then reads the lists store() returns at each pass). resident="dynamic" (where dynamic_state(blocks)): a cache the model
-    computes on the GPU stays in VRAM first, the model's dynamic preload planning it with its weights, and goes to RAM only for the blocks
-    that do not stay there. minimal: the least VRAM, the state of the block running only (one slot, released after each block, no
+    computes on the GPU can stay in VRAM after all weights fit. A first pass may store a complete bank inside that allowance.
+    Later passes can promote groups from RAM using measured room. minimal: only the running block (one slot, released after each block, no
     prefetch)."""
     from .state_ring import StateRing
     owner = _owner(blocks if isinstance(blocks, torch.nn.Module) else blocks[0])
@@ -305,6 +387,24 @@ def state_ring(blocks, name="state", resident=False, minimal=False):
     entries = [f"{model_id}/{names[block]}" for block in blocks]  # the blocks' entries: the ring follows their schedule
     return StateRing(len(blocks), torch.device("cuda", torch.cuda.current_device()), manager, name, modules=blocks, model_id=model_id, entries=entries,
                      resident=resident, minimal=minimal)
+
+
+def state_room(module):
+    """Uncommitted bytes for optional caches after the automatic preload's weights and state.
+    Zero until measured and while weights stream. Check between passes, outside graph capture.
+    A hint for choosing recomputation. Use a dynamic ring for the actual allocation and eviction.
+    """
+    if isinstance(module, (list, tuple)):
+        if not module:
+            return 0
+        module = module[0]
+    owner = _owner(module)
+    if owner is None:
+        return 0
+    manager, model_id = owner
+    if not dynamic_preload(module) or not weights_resident(manager.models[model_id]):
+        return 0
+    return max(0, manager.state_room(model_id) - manager.state_commitment(model_id))
 
 
 def dynamic_state(module):
@@ -685,7 +785,7 @@ def requires_layer_offload(module):
     return any(name.startswith(model_id + "/") and size for name, size in manager.blocks_of_modules_sizes.items())
 
 
-DISPOSABLE_PRIORITY = 2  # in the VRAM pressure order (mmgp.memory_pressure): after expert copies and ring state (0) and preloaded blocks (1)
+DISPOSABLE_PRIORITY = 2  # in the VRAM pressure order (mmgp.memory_pressure): after ring state (-1), expert copies (0) and preloaded blocks (1)
 
 
 class Disposable:

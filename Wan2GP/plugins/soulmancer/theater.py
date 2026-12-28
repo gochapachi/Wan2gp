@@ -19,10 +19,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from shared.deepy.model_downloads import template_models
+
 from .activity import Activity, action
 from .playback import Playback
 from .performance import StageTake, VoiceScript
-from .presets import GESTURE_GUIDANCE, GROUP_BATCH, SPEECH_GUIDANCE, character_brief
+from .presets import GESTURE_GUIDANCE, GROUP_BATCH, PERSONALITY_CHARS, SPEECH_GUIDANCE, character_brief
 from . import production
 from .recorder import TAIL_SECONDS
 from .store import MAX_GROUP
@@ -97,7 +99,7 @@ _VOICE_AGE = re.compile(r"\b(?:\d{1,3}[- ]years?[- ]old|(?:early |mid[- ]|late )
 
 class Role(BaseModel):
     character: str = Field(min_length=1, max_length=60)
-    personality: str = Field(min_length=1, max_length=1200)
+    personality: str = Field(min_length=1, max_length=PERSONALITY_CHARS)
     portrait: str = Field(min_length=1, max_length=1200)
     voice: str = "design"
     voice_description: str = Field(default="", max_length=800)
@@ -168,7 +170,7 @@ class Draft(BaseModel):
 class ReviewRole(Role):
     """Unfinished fields are allowed on Save draft only. Approval still validates a full Draft."""
     character: str = Field(max_length=60)
-    personality: str = Field(max_length=1200)
+    personality: str = Field(max_length=PERSONALITY_CHARS)
     portrait: str = Field(max_length=1200)
 
 
@@ -394,8 +396,8 @@ def play_workspace(client, store, conversation, title=""):
     return client.ensure_workspace(conversation, folder)
 
 
-def media_workshop(client, store, conversation):
-    return client.web_session(play_workspace(client, store, conversation))
+def media_workshop(client, store, conversation, required_models):
+    return client.web_session(play_workspace(client, store, conversation), required_models=required_models)
 
 
 def generate_media(workshop, settings, media, template, stopped, activity=None):
@@ -438,7 +440,6 @@ class Theater:
         self.direction_marks = None
         self.cutaway = None
         self.template = None
-        self.workshop = None
         self.templates = {}
         self.assets = {}
         self.missing = set()
@@ -632,6 +633,7 @@ Write specific events, including the final outcome. Never use generic chapter la
 No quotations, sample lines or scripted dialogue anywhere in the outline.
 Include every slot in order. Use its exact character name throughout. Infer missing names from the role direction
 and story. All names must be distinct. Keep assigned looks. Apply each direction to the role and its personality.
+Keep everything an assigned personality says about how the character talks (dialect, slang, bluntness, favourite expressions), in its own words.
 For each role write a solo English portrait and a concise English voice_description, even for an assigned avatar.
 Match the portrait's age, sex and physical presence. Follow explicit casting directions first.
 Voice design hears ONLY voice_description and sample_text. Begin with exactly "Female voice" for a woman
@@ -841,6 +843,7 @@ The tool renders the requested previews. No written answer or code fence."""
         self.prepare_action = prepare
         try:
             with session.plugin.deepy.run(request, media=media, engine=session.engine,
+                    required_models=template_models("gen_image", "gen_speech_from_description"),
                     deferred_tools=("wangp_plugins:soulmancer:prepare",), instructions=instructions,
                     **session.writer_options()) as job:
                 result = wait(session, job)
@@ -1158,7 +1161,8 @@ Match the portrait's age, gender, build and bearing with a clear register, reson
 For a powerful mature male figure prefer a deep, full chest voice unless directed otherwise.
 Keep the voice direction concise. Only if the director requests different audition words, include a sample_text
 field alongside value on the voice change, 24–32 words in character in the language of the story.
-For prop, slot is the one-based index in props and value is a new image description. Only edit requested props.
+For prop, slot is the one-based index in props and value is a new image description, or an object with label and
+description when the object itself changes. Only edit requested props.
 {"Include a change with slot 0, item suggestions, value an array of up to four new hand props with label and description. Exclude supplied objects." if suggest else "Never add or remove props."}
 For portrait, value is a solo English portrait prompt. For voice, value is an English voice description with gender,
 age, pitch, timbre, accent and emotional delivery. For personality, value is a character description.
@@ -1179,11 +1183,14 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
         requested = {(c.slot, c.item) for c in changes if c.comment.strip()}
         allowed = {(i, item) for i in range(1, len(draft.cast)+1) for item in ("portrait", "voice", "personality")}
         allowed.add((0, "story"))
-        allowed.update((ref.suggestion, "prop") for ref in self.play.references if ref.suggestion and ref.suggestion <= len(draft.props))
+        allowed.update((i, "prop") for i in range(1, len(draft.props)+1))
+        # Ticked props are generated by _render_review. Edit the others' text without creating their image.
+        shown = {ref.suggestion for ref in self.play.references if ref.kind == "kept_prop"}
         if suggest:
             requested.add((0, "suggestions"))
         updated = draft.model_dump()
         renders = set()
+        unknown = []
         try:
             for change in edits:
                 slot = change["slot"]
@@ -1192,13 +1199,17 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
                 item = change["item"]
                 key = (slot, "voice" if item == "voice_description" else item)
                 if key not in requested and not (feedback and key in allowed):
+                    if key not in allowed:
+                        unknown.append(f"{item} {slot}")
                     continue
                 requested.discard(key)
                 slot, item = key
                 value = change["value"]
-                if item in ("voice", "portrait", "prop"):
-                    if not isinstance(value, str) or not value.strip():
-                        raise ValueError
+                if item == "prop" and isinstance(value, dict):
+                    value = {k: value[k] for k in ("label", "description") if k in value}
+                elif item in ("voice", "portrait", "prop") and (not isinstance(value, str) or not value.strip()):
+                    raise ValueError
+                if item in ("voice", "portrait") or item == "prop" and slot in shown:
                     renders.add(key)
                 if item == "story":
                     if isinstance(value, str):
@@ -1207,7 +1218,7 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
                 elif item == "suggestions":
                     updated["props"] = value
                 elif item == "prop":
-                    updated["props"][slot-1]["description"] = value
+                    updated["props"][slot-1].update(value if isinstance(value, dict) else {"description": value})
                 else:
                     actor = updated["cast"][slot-1]
                     if item == "voice":
@@ -1220,6 +1231,9 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
             revised = Draft.model_validate(updated)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise ValueError("Deepy returned an unreadable edit. Your cast is intact. Try asking for one change at a time.") from error
+        if unknown:
+            raise ValueError(f"Unknown changes: {', '.join(unknown)}. Items are story (slot 0), portrait, voice and personality "
+                             "(actor slot) and prop (prop slot). Your cast is intact.")
         if requested:
             missing = ", ".join(f"{item} {slot}" if slot else item for slot, item in sorted(requested))
             raise ValueError(f"Deepy skipped these requests — {missing}. Your cast is intact. Rephrase those requests and retry.")
@@ -1272,7 +1286,7 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
         stage = cls(Play(free_stage=True, cast=cast, brief=brief, seconds=30, backgrounds=0, costumes=0,
                          draft_video=preview, card_motion=motion, references=references), uploads)
         stage.draft = Draft(title=title, story=brief, chapters=["Follow the director's latest instructions."],
-                            cast=[Role(character=a["name"], voice=a["voice"], personality=(a.get("personality") or a["name"])[:1200],
+                            cast=[Role(character=a["name"], voice=a["voice"], personality=a.get("personality") or a["name"],
                                        portrait=(a.get("look") or a["name"])[:1200]) for a in actors])
         return stage
 
@@ -1299,10 +1313,11 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
         # Resolve live presets and Deepy's general properties exactly as for a template in wangp_generate.
         from shared.mcp.server import _deepy_template_settings
         ctx = self.render_context
-        if ctx is None and self.workshop is None:
-            self.workshop = media_workshop(session.plugin.deepy, session.store, session.conversation_id)
+        if ctx is None:
+            required = {self.templates[task]["settings"]["model_type"]} if task in self.templates else template_models(task)
+            workshop = media_workshop(session.plugin.deepy, session.store, session.conversation_id, required)
         if task not in self.templates:
-            self.templates[task] = _deepy_template_settings(ctx.session if ctx else self.workshop, task, "default")
+            self.templates[task] = _deepy_template_settings(ctx.session if ctx else workshop, task, "default")
         template = self.templates[task]
         settings = {k: v for k, v in template["settings"].items() if k not in ("prompt", "alt_prompt")}
         settings["prompt"] = prompt
@@ -1336,7 +1351,7 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
         activity = Activity(session, action({"name": task}))
         session.deepy_status(activity.task)
         try:
-            return generate_media(self.workshop, settings, media, template["template"],
+            return generate_media(workshop, settings, media, template["template"],
                                   lambda: session.stopping.is_set() or (insert is not None and session._interrupted()), activity)
         finally:
             session.deepy_status()
@@ -1366,6 +1381,8 @@ Targeted requests: {json.dumps([c.model_dump() for c in changes if c.comment.str
             index = next((i for i, ref in enumerate(refs) if ref.suggestion == slot and ref.kind == "kept_prop"), len(refs))
             if index == len(refs):
                 refs.append(Reference(kind="kept_prop", label=prop.label, suggestion=slot))
+            elif self.draft and prop.label != self.draft.props[slot-1].label:  # renamed by a revision
+                refs[index] = refs[index].model_copy(update={"label": prop.label})
             pictures[index+1] = photo(path)
         for i, data in pictures.items():
             path = session.session_dir / f"reference-{i}.jpg"
@@ -1447,7 +1464,6 @@ Cast: {json.dumps([r.model_dump() for r in missing], ensure_ascii=False)}"""
         uploaded.difference_update(replace)
         self.assets, self.uploaded = assets, uploaded
         self.missing.clear()
-        self.workshop = None
         return True
 
     def _assign_cast(self, session, draft, reuse):
@@ -1547,7 +1563,6 @@ Cast: {json.dumps([r.model_dump() for r in missing], ensure_ascii=False)}"""
                 return
             session.store._store_sample(session.session_dir / f"actor-{index}.wav", path.read_bytes(), path.name)
             self.pending_voices.remove(index)
-        self.workshop = None
 
     def _save_play(self, session):
         session.store._write_json(session.session_dir / "play.json", {
@@ -1665,7 +1680,6 @@ Cast: {json.dumps([r.model_dump() for r in missing], ensure_ascii=False)}"""
                 # A custom avatar can change or disappear after the performance.
                 shutil.copyfile(actor["portrait"], session.session_dir / f"source-{i}")
         self._save_play(session)
-        self.workshop = None
         session.avatars = actors
         session.by_name = {a["name"].lower(): a for a in actors}
         self._cast(session)
@@ -1969,10 +1983,7 @@ Cast: {json.dumps([r.model_dump() for r in missing], ensure_ascii=False)}"""
         if len(title) > 76:
             title = title[:76].rsplit(" ", 1)[0] + "…"
         item = {"key": key, "kind": "audio" if shot.kind == "music" else shot.kind, "name": title}
-        try:
-            path = self._generate(session, task, shot.prompt, insert=item)
-        finally:
-            self.workshop = None
+        path = self._generate(session, task, shot.prompt, insert=item)
         if not path or session._interrupted() or session.stopping.is_set():
             return
         target = session.session_dir / "inserts" / (key + path.suffix)

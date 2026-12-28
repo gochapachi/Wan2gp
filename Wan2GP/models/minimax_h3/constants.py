@@ -1,6 +1,7 @@
 import os
 
 H3_PHASE_2_NOISE_LEVEL_START_DEFAULT = 0.9035
+H3_PHASE_2_NOISE_LEVEL_START_SETTING = {"label": "Phase 2 Noise Level Start", "type": "number", "min": 0.01, "max": 1.0, "step": 0.0001}
 REFVSR_LORA_KEY = "minimax_h3_refvsr_lora"
 REFVSR_ADAPTER = "taomate_refvsr_1550_adapter_bf16.safetensors"
 REFVSR_UPSAMPLER = "taomate_refvsr_1550_upsampler_bf16.safetensors"
@@ -57,6 +58,8 @@ VIDEO_VAE_INT8_FILE = "minimax_h3/minimax_h3_video_vae_qkv_split_int8_convrot.sa
 VIDEO_VAE_LIGHT_FILE = "minimax_h3/minimax_h3_lightvae_lite_bf16.safetensors"
 VIDEO_VAE_LIGHT_INT8_FILE = "minimax_h3/minimax_h3_lightvae_qkv_split_lite_int8_convrot.safetensors"
 VIDEO_VAE_SOL_INT8_FILE = "minimax_h3/minimax_h3_sol_vae_int8_convrot.safetensors"  # the H3 encoder with Sol-H3-VAE's decoder
+LIVEVAE_ENCODER_FILE = "minimax_h3/h3_livevae_encoder_int8_convrot.safetensors"
+LIVEVAE_INT8_FILE = "minimax_h3/h3_livevae_decoder_int8_convrot.safetensors"
 AUDIO_VAE_FILE = "MiniMax-H3-audio_vae_fp32.safetensors"
 LATENT_UPSCALER_FOLDER = "minimax_h3"
 LATENT_UPSCALER_FILE = "minimax_h3_latent_upscaler_3d_bf16.safetensors"

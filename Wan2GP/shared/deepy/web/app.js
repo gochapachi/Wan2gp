@@ -36,9 +36,11 @@
       else if (message.type === 'gallery') gallery(message.data);
       else if (message.type === 'workspaces') workspaces.render(message.data);
       else if (message.type === 'display_settings') WAC.applyDisplaySettings(message.data);
+      else if (message.type === 'download_mode') $('#offline-warning').hidden = !message.data.offline;
       else if (message.type === 'voice_config') WAC.setVoiceMode?.(message.data.mode);
       else if (message.type === 'restoration') { WAC.setRestoration(message.data?.pending ? message.data : null); progress(generationProgress); }
       else if (message.type === 'progress') progress(message.data);
+      else if (message.type === 'pending') WAC.showPending(message.data);
       else if (message.type === 'sessions') sessions(message.data);
       else if (message.type === 'settings') {
         if (currentTab === 'settings') renderSettings(message.data);
@@ -196,6 +198,7 @@
       let input = container.querySelector('[name="'+def.key+'"]');
       if (!input) {
         const label = document.createElement('label'); label.textContent = def.label;
+        if (def.info) label.title = def.info;
         input = document.createElement(def.choices ? 'select' : 'input'); input.name = def.key;
         label.append(input); container.append(label);
       }
@@ -360,6 +363,7 @@
     }
   }
   function snapshot(state, notify = false) {
+    $('#offline-warning').hidden = !state.download_mode.offline;
     workspaces.render(state.workspaces, true);
     WAC.applyDisplaySettings(state.display_settings);
     WAC.setRestoration(state.restoration?.pending ? state.restoration : null);
@@ -367,6 +371,7 @@
     WAC.multiSessionEnabled = state.multi_session;
     consumeChat(state.chat, notify); gallery(state.gallery); progress(state.progress);
     sessions(state);
+    WAC.showPending(state.pending);
     if (currentTab === 'settings') loadSettings();
   }
   function sessions(state) {
@@ -385,6 +390,8 @@
     picker.disabled = pluginSession;
     $('#rename-session').disabled = pluginSession;
     $('#delete-session').disabled = pluginSession || !WAC.activeSessionId;
+    for (const id of ['#rename-session', '#delete-session']) $(id).hidden = !!state.scheduled_run;
+    $('#stop-run').hidden = !state.scheduled_run;
     $('.session-bar').hidden = currentTab !== 'chat' || !(state.multi_session || pluginSession);
     WAC.setQueuedEditButtonLabels(!!WAC.queuedEditMessageId);
   }
@@ -542,6 +549,7 @@
     };
     $('#rename-session').onclick = () => openSessionDialog('rename');
     $('#delete-session').onclick = () => openSessionDialog('delete');
+    $('#stop-run').onclick = () => control('stop_run');
     $('#cancel-session-rename').onclick = () => $('#rename-session-dialog').close();
     $('#rename-session-form').onsubmit = async event => {
       event.preventDefault();

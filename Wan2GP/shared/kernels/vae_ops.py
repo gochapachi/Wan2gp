@@ -38,6 +38,10 @@ try:
     from . import causal_pad_triton as _causal_pad
 except (ImportError, OSError, RuntimeError):
     _causal_pad = None
+try:
+    from . import wide_attention_triton as _wide
+except (ImportError, OSError, RuntimeError):
+    _wide = None
 
 _AUDIO_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -55,6 +59,24 @@ def pack_rgb(x_list):
     x = x.to(dtype=torch.float32, copy=True)
     x = x.add_(1).mul_(127.5).add_(0.5).clamp_(0, 255).to(torch.uint8)
     return x.permute(1, 2, 3, 0).contiguous()
+
+
+def relu_pairs(x_list):
+    """ReLU on TCHW features followed by pairing frames along channels, repeating an odd last frame."""
+    x = take(x_list)
+    n, c, h, w = x.shape
+    valid = (_video is not None and c == 64 and 0 < n <= 65535 and 0 < (n + n % 2) * c * h * w < 2**31
+             and x.is_contiguous(memory_format=torch.channels_last) and cuda_inference(x, dtypes=_DTYPES))
+    if choose("Video ReLU + Frame Pairs", owned_triton=valid):
+        return _video.relu_pairs(x)
+    x = F.relu(x, inplace=True)
+    if n % 2 == 0:
+        return torch.cat((x[::2], x[1::2]), dim=1)
+    out = torch.empty((n // 2 + 1, 2 * c, h, w), device=x.device, dtype=x.dtype, memory_format=torch.channels_last)
+    out[:, :c].copy_(x[::2])
+    out[:-1, c:].copy_(x[1::2])
+    out[-1:, c:].copy_(x[-1:])
+    return out
 
 
 def prepare_rotary(cos, sin):
@@ -150,10 +172,13 @@ def swiglu(x_list):
     return _video.swiglu(x) if kernel_policy.allow_approximate() else _video.swiglu_(x)
 
 
-def scaled_residual(x_list, scale, residual):
+def scaled_residual(x_list, scale, residual, *, write_residual=False):
+    """Scale with a separate rounding before addition, optionally updating the residual in place."""
     x = take(x_list)
     if choose(owned_triton=_video is not None and cuda_inference(x, dtypes=_DTYPES)):
-        return _video.residual_(x, scale, residual)
+        return _video.residual_(x, scale, residual, write_residual=write_residual)
+    if write_residual:
+        return residual.add_(x.mul_(scale))
     return x.mul_(scale).add_(residual)
 
 
@@ -459,7 +484,10 @@ def attention(q, k, v, chunk_bytes=64 << 20):
     """F.scaled_dot_product_attention(q, k, v) of (batch, heads, tokens, dim) tensors: one call where SDPA has a flash, memory-efficient or
     cuDNN kernel for them. Elsewhere (BF16 on Turing...) its math path materializes every score in FP32, 2.4 GiB for the single-head
     mid-block attention of a VAE's 1024 px tile: there, by chunks of queries whose scores take at most chunk_bytes, each attending all the
-    keys (values differ by rounding only)."""
+    keys (values differ by rounding only). A 512-channel head, too wide for the flash kernel, takes WanGP's (approximate: the sums' order)."""
+    if (choose("Wide Attention", owned_triton=_wide is not None and q.shape[-1] == _wide.DIM and q.shape[-2] * k.shape[-2] >= _wide.MIN_SCORES
+               and q.dtype == k.dtype == v.dtype and cuda_inference(q, dtypes=_DTYPES, approximate=True)) is not None):
+        return _wide.attention(q, k, v)
     sdpa = torch.backends.cuda
     params = sdpa.SDPAParams(q, k, v, None, 0.0, False, False)
     rows = max(1, chunk_bytes // (q.shape[0] * q.shape[1] * k.shape[-2] * 4))

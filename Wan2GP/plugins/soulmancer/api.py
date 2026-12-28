@@ -13,24 +13,29 @@ import uuid
 import zipfile
 from contextlib import suppress
 from pathlib import Path
+from typing import Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from PIL import Image
 from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from shared.deepy.assets import browser_language
 from shared.utils.app_outputs import extract_thumbnail, preview_path
 from shared.utils.gallery_sources import APP_EXTENSIONS
 
+from . import presets
 from .engine import auto_profile_text, deepy_engine_choice, face_spec, render_plan
 from .face import dlss_intensity
-from .presets import USER_VOICES, VOICES
+from .live_words import LiveWords
+from .presets import PERSONALITY_CHARS, USER_VOICES, VOICES
 from .recorder import clip_video
-from .store import IDLE_SETTINGS, MAX_GROUP, MEMORY_CHOICES, RENDER_MODES, RETIRED_RENDER_MODES, RESOLUTIONS, UPSCALERS, WEB, WHILE_WORKING_CHOICES, saved_upscaling
+from .store import BONSAI_RESERVED_RAM, IDLE_SETTINGS, MAX_GROUP, MEMORY_CHOICES, RENDER_MODES, RETIRED_RENDER_MODES, RESOLUTIONS, UPSCALERS, WEB, WHILE_WORKING_CHOICES, saved_upscaling
 
 GALLERY = Path(__file__).resolve().parents[2] / "shared" / "gradio"
 GUIDE = Path(__file__).resolve().parents[2] / "docs" / "SOULMANCER.md"
-SHARED_ASSETS = ("page_gpu.js", "progress.css", "confirm.js", "confirm.css", "media_viewer.js", "media_viewer.css", "image_zoom.js", "image_zoom.css")
+SHARED_ASSETS = ("page_gpu.js", "progress.css", "activity_bar.js", "confirm.js", "confirm.css", "media_viewer.js", "media_viewer.css", "image_zoom.js", "image_zoom.css")
 ASSET = re.compile(r"(?:js|css)/[\w.-]+\.(?:js|css)|(?:portraits|voices|icons)/[\w.-]+\.(?:jpg|png|svg|mp3|ogg|wav)|[\w.-]+\.(?:svg|png)")
 MEDIA_TYPES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".mov", ".webm", ".mkv", ".mp3", ".wav", ".ogg", ".flac", ".m4a"}
 VOICE_TYPES = {".webm", ".ogg", ".wav", ".mp3", ".m4a", ".mp4", ".flac"}
@@ -40,6 +45,7 @@ class ConfigUpdate(BaseModel):
     mode: str | None = None
     solo: str | None = None
     group: list[str] | None = None
+    video: bool | None = None
     resolution: str | None = None
     user_name: str | None = Field(default=None, max_length=40)
     idle_animation: bool | None = None
@@ -47,6 +53,7 @@ class ConfigUpdate(BaseModel):
     voice_delivery: bool | None = None
     kv_cache: str | None = None
     deepy_engine: str | None = None
+    bonsai_reserved_ram: str | None = None
     idle_audio: str | None = None
     idle_caption: str | None = None
     idle_reference: str | None = None
@@ -77,6 +84,7 @@ class Start(BaseModel):
     performance: bool = False
     mode: str = "solo"
     cast: list[str] = Field(default_factory=list)
+    framing: Literal["close", "auto"] | None = None  # absent: use each character's saved choice
     rewind: str | None = None  # user message to replace
     replay: str | None = None  # user message to answer again
     conversation: str | None = None  # an id of the cast's, "new", or none for its latest
@@ -119,8 +127,9 @@ def create_app(service) -> FastAPI:
         return JSONResponse({"detail": str(error)}, status_code=409)
 
     @app.get("/", response_class=HTMLResponse)
-    def index():
+    def index(accept_language: str | None = Header(None)):
         from shared.deepy.chat import embed_plugin_chat
+        service.ears.browser = browser_language(accept_language)
         page = embed_plugin_chat((WEB / "index.html").read_text(encoding="utf-8"))
         page = re.sub(r'href="(assets/)([^"?]+)"', lambda match: f'href="{match[1]}{match[2]}?v={(WEB / match[2]).stat().st_mtime_ns}"' if (WEB / match[2]).is_file() else match[0], page)
         page = page.replace('src="assets/js/app.js"', f'src="assets/js/app.js?v={player_version}"')
@@ -142,11 +151,14 @@ def create_app(service) -> FastAPI:
         return asset(f"portraits/{name}")
 
     @app.get("/api/portrait/{avatar_id}")
-    def custom_portrait(avatar_id: str):
+    def custom_portrait(avatar_id: str, body: bool = False):
         avatar = store.avatar(avatar_id)
-        if avatar is None or not Path(avatar["portrait"]).is_file():
+        if avatar is None:
             raise HTTPException(404)
-        return FileResponse(avatar["portrait"], headers={"Cache-Control": "no-cache"})
+        path = store._body_path(avatar) if body else (store._portrait_path(avatar) if avatar.get("close_url") else Path(avatar["portrait"]))
+        if path is None or not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path, headers={"Cache-Control": "no-cache"})
 
     def avatar_choices(config=None):
         """The choices of the avatar's settings, from their sources: its model's KV Cache setting and WanGP's memory profiles."""
@@ -160,16 +172,19 @@ def create_app(service) -> FastAPI:
             options = [{"label": f"Auto · {resolved}" if value == "auto" else label, "value": value} for value, label in choices.items()]
             idle_choices.append({"name": name, "label": title, "choices": options})
         kv_cache = next(setting for setting in service.plugin.get_model_def(face_model(config, server_config)[0])["custom_settings"] if setting["id"] == "kv_cache")
+        ram_advice = deepy_ram_advice(config, server_config)
         return {"kv_caches": video_kv_choices(config, server_config, kv_cache["choices"]),
                 "deepy_engine_choices": deepy_engine_choices(),
+                "bonsai_ram_choices": [dict(value=value, label=label) for value, label in BONSAI_RESERVED_RAM.items()],
+                "deepy_ram_advice": ram_advice,
                 "voice_choices": voice_choices(server_config),
                 "upscaler_choices": upscaler_choices(config, server_config),
                 "idle_auto": idle["audio"],
                 "idle_choices": idle_choices,
                 "memory_profiles": [{"label": f"Auto: {auto_profile_text(config, server_config)}", "value": "auto"}, *({"label": label, "value": value} for label, value in service.plugin.memory_profile_choices)], "memory_choices": MEMORY_CHOICES,
                 "while_working_choices": WHILE_WORKING_CHOICES, "weights_choices": weights_choices(server_config), "text_encoder_choices": text_encoder_choices(config, server_config), "upscaling_choices": upscaling_choices(config, server_config),
-                "start_advice": [advice for advice in (w4_kernels_advice(config, server_config), dlss_install_advice(config, server_config),
-                                                       deepy_ram_advice(config, server_config)) if advice]}
+                "start_advice": [advice for advice in (config["video"] and w4_kernels_advice(config, server_config), config["video"] and dlss_install_advice(config, server_config),
+                                                       ram_advice) if advice]}
 
     @app.post("/api/settings-preview")
     def preview(update: ConfigUpdate):
@@ -181,7 +196,9 @@ def create_app(service) -> FastAPI:
             raise ValueError(f"Unknown upscaler: {update.upscaler}")
         if update.resolution is not None and update.resolution not in RESOLUTIONS:
             raise ValueError(f"Unknown resolution: {update.resolution}")
-        for key in ("memory_profile", "upscaling", "upscaler", "weights", "text_encoder", "voice_weights", "resolution", "deepy_engine"):
+        if update.bonsai_reserved_ram is not None and update.bonsai_reserved_ram not in BONSAI_RESERVED_RAM:
+            raise ValueError(f"Unknown Bonsai Reserved RAM setting: {update.bonsai_reserved_ram}")
+        for key in ("memory_profile", "upscaling", "upscaler", "weights", "text_encoder", "voice_weights", "resolution", "deepy_engine", "bonsai_reserved_ram"):
             value = getattr(update, key)
             if value is not None:
                 draft[key] = value
@@ -196,7 +213,15 @@ def create_app(service) -> FastAPI:
         resolution, model_type = render_plan(config, server_config)[0], face_model(config, server_config)[0]
         listed = store.avatars()
         for avatar in listed:
-            avatar["aspect"] = round(service.face.frame_aspect(avatar["portrait"], resolution, model_type), 4)
+            try:
+                if avatar.get("framing") == "body":
+                    avatar["close_aspect"] = round(service.face.frame_aspect(str(store._portrait_path(avatar)), resolution, model_type), 4)
+                avatar["aspect"] = round(service.face.frame_aspect(avatar["portrait"], resolution, model_type, full_body=avatar.get("framing") == "body"), 4)
+            except (OSError, Image.DecompressionBombError):
+                # Keep the card editable. The placeholder is only for the page, never a face for generation.
+                avatar.update(aspect=0.75, portrait_url="portraits/unavailable.svg")
+                if avatar.get("close_url"):
+                    avatar["body_url" if "close_aspect" in avatar else "close_url"] = avatar["portrait_url"]
         return listed
 
     def state():
@@ -207,9 +232,10 @@ def create_app(service) -> FastAPI:
         if any(c.get("disabled") and c["value"] == config["upscaler"] for c in choices["upscaler_choices"]):
             config["upscaler"] = "auto"  # A DLSS preference saved on a different PC.
         casts = {"solo": [config["solo"]], "group": config["group"]}
-        return {"config": config, "avatars": avatars(), "voices": [{"id": key, **value} for key, value in VOICES.items()], "resolutions": list(RESOLUTIONS),
+        return {"config": config, "avatars": avatars(), "distant_views": presets.DISTANT_VIEWS,
+                "voices": [{"id": key, **value} for key, value in VOICES.items()], "resolutions": list(RESOLUTIONS),
                 "you": store.you(), "user_voices": [{"id": key, "label": value["label"]} for key, value in USER_VOICES.items()],
-                "max_group": MAX_GROUP, "conversations": {mode: store.conversations(cast) for mode, cast in casts.items()},
+                "max_group": MAX_GROUP, "personality_chars": PERSONALITY_CHARS, "conversations": {mode: store.conversations(cast) for mode, cast in casts.items()},
                 "group_conversations": store.group_conversations(avatar["id"] for avatar in store.avatars()), **choices, **service.snapshot()}
 
     @app.get("/api/state")
@@ -238,7 +264,8 @@ def create_app(service) -> FastAPI:
             if name in fields and fields[name] not in options:
                 raise ValueError(f"Unknown {name.replace('_', ' ')}: {fields[name]}")
         for name, key in (("kv_cache", "kv_caches"), ("memory_profile", "memory_profiles"), ("memory", "memory_choices"), ("while_working", "while_working_choices"),
-                          ("deepy_engine", "deepy_engine_choices"), ("voice_weights", "voice_choices"), ("upscaler", "upscaler_choices"),
+                          ("deepy_engine", "deepy_engine_choices"), ("bonsai_reserved_ram", "bonsai_ram_choices"),
+                          ("voice_weights", "voice_choices"), ("upscaler", "upscaler_choices"),
                           ("weights", "weights_choices"), ("text_encoder", "text_encoder_choices"), ("upscaling", "upscaling_choices")):
             if name in fields and fields[name] not in [choice["value"] for choice in choices[key] if not choice.get("disabled")]:
                 raise ValueError(f"Unknown {name.replace('_', ' ')}: {fields[name]}")
@@ -246,6 +273,10 @@ def create_app(service) -> FastAPI:
             before = store.config()
             after = store.update(**fields)
             server_config = service.render_config
+            session = service.session
+            if session is not None and not session.finished.is_set():
+                # Saved Deepy changes take effect on reopen. They must not reload the avatar mid-line.
+                before, after = session.video_config(before), session.video_config(after)
             reload_model = face_spec(before, server_config) != face_spec(after, server_config)
             render = render_plan(after, server_config)
             dlss_changed = dlss_intensity(render[1]) is not None and before["dlss_stabilize"] != after["dlss_stabilize"]
@@ -295,15 +326,17 @@ def create_app(service) -> FastAPI:
         return FileResponse(avatar["voice_sample"], media_type="audio/wav", headers={"Cache-Control": "no-cache"})
 
     @app.post("/api/avatars")
-    async def save_avatar(data: str = Form(...), portrait: UploadFile | None = File(default=None), sample: UploadFile | None = File(default=None)):
+    async def save_avatar(data: str = Form(...), portrait: UploadFile | None = File(default=None), sample: UploadFile | None = File(default=None),
+                          body: UploadFile | None = File(default=None)):
         fields = json.loads(data)
         content = await portrait.read() if portrait is not None else None
-        if content is not None and len(content) > 20 * 2**20:
+        full = await body.read() if body is not None else None
+        if max(len(content or b""), len(full or b"")) > 20 * 2**20:
             raise ValueError("The portrait is too large (20 MB at most).")
         sound = (await sample.read(), sample.filename) if sample is not None else None
         if sound is not None and len(sound[0]) > 50 * 2**20:
             raise ValueError("The voice sample is too large (50 MB at most).")
-        avatar = await run_in_threadpool(store.save_avatar, fields, content, sound)
+        avatar = await run_in_threadpool(store.save_avatar, fields, content, sound, full)
         return {"avatar": avatar, **state()}
 
     @app.get("/api/avatars/{avatar_id}/export")
@@ -335,10 +368,12 @@ def create_app(service) -> FastAPI:
         return JSONResponse(time.perf_counter(), headers={"Cache-Control": "no-store"})
 
     @app.post("/api/session/start")
-    async def start(request: Start):
+    async def start(request: Start, accept_language: str | None = Header(None)):
+        service.ears.browser = browser_language(accept_language)
         if request.mode not in ("solo", "group"):
             raise ValueError("mode is solo or group")
-        await run_in_threadpool(service.start, request.mode, request.cast[:MAX_GROUP], request.conversation, request.rewind, request.replay, request.performance)
+        await run_in_threadpool(service.start, request.mode, request.cast[:MAX_GROUP], request.conversation, request.rewind, request.replay,
+                                request.performance, framing=request.framing)
         return state()
 
     @app.get("/api/theater")
@@ -457,7 +492,7 @@ def create_app(service) -> FastAPI:
         return state()
 
     @app.post("/api/theater/approve")
-    def approve(conversation: str = Form(...), outline: str = Form(..., max_length=48000),
+    def approve(conversation: str = Form(...), outline: str = Form(..., max_length=160000),
                 revision: int | None = Form(None), revisions: str = Form("", max_length=32000),
                 stage: str = Form("", max_length=4000), images: list[UploadFile] = File(default=[]),
                 save_draft: bool = Form(False)):
@@ -795,10 +830,13 @@ def create_app(service) -> FastAPI:
 
     @app.post("/api/session/voice")
     async def voice(file: UploadFile = File(...), started: float | None = Form(default=None), conversation: str | None = Form(default=None),
-                    delivery: str = Form("", max_length=100)):
+                    delivery: str = Form("", max_length=100), held: bool = Form(default=False), message: str = Form(""), samples: int = Form(0),
+                    thinking_grace_ms: int | None = Form(None, ge=0, le=5000), pause_revision: int | None = Form(None, ge=0),
+                    playback: str = Form("")):
         session = chatting()
         if conversation is not None and conversation != session.conversation_id:
             raise ValueError("This voice message belongs to a different conversation.")
+        cursor = PlaybackCursor.model_validate_json(playback) if playback else None
         received = time.perf_counter()
         suffix = Path(file.filename or "voice.webm").suffix.lower() or ".webm"
         if suffix not in VOICE_TYPES:
@@ -807,11 +845,40 @@ def create_app(service) -> FastAPI:
         with path.open("wb") as handle:
             shutil.copyfileobj(file.file, handle)
         try:
-            text = await run_in_threadpool(session.hear, path, received if started is None else _started(started), client_started=started, preferences=delivery)
+            result = await run_in_threadpool(session.hear, path, received if started is None else _started(started), client_started=started, preferences=delivery, held=held,
+                                             live=service.saying.get(message), samples=samples, thinking_grace_ms=thinking_grace_ms,
+                                             pause_revision=pause_revision, playback=cursor)
         finally:
             with suppress(OSError):
                 path.unlink()
-        return {"text": text}
+        return result if isinstance(result, dict) else {"text": result}
+
+    @app.websocket("/api/session/microphone")
+    async def microphone(socket: WebSocket, conversation: str, message: str, rate: int = Query(ge=8000, le=192000)):
+        """A voice message while the user says it: its mono 16-bit sound, {"pause": samples} where it may end. Its words so far come back."""
+        await socket.accept()
+        session = service.session
+        if session is None or session.conversation_id != conversation or not session.live_words:
+            return await socket.close()
+        loop, texts = asyncio.get_running_loop(), asyncio.Queue()
+        live = service.saying[message] = LiveWords(session, rate, lambda text: loop.call_soon_threadsafe(texts.put_nowait, text))
+
+        async def answer():
+            while True:
+                await socket.send_json({"text": await texts.get()})
+
+        sender = asyncio.create_task(answer())
+        try:
+            while (part := await socket.receive())["type"] != "websocket.disconnect":
+                if part.get("bytes"):
+                    live.add(part["bytes"])
+                else:
+                    live.pause(int(json.loads(part["text"])["pause"]))
+        finally:
+            del service.saying[message]
+            live.close()
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
 
     @app.post("/api/session/media")
     async def media(file: UploadFile = File(...), text: str = Form(default=""), started: float | None = Form(default=None), delivery: str = Form("", max_length=100)):

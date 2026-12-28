@@ -163,6 +163,16 @@ def norm_modulate_rows(x, norm, shift, scale, segments, shape=None, dtype=None):
     fused = _fused_norm(norm, x.dtype) if dtype in (None, x.dtype) else None
     if fused is not None:
         source.fill_prepared, source.fill_prepared_at = row_fills(x, fused[0], fused[1], scale, shift, segments, fused[2])
+        if shape is not None and scale is not None and x.dim() == 2 and x.is_contiguous():
+            # A factorized projection prepares its own input from the original 16-bit modulation.
+            # Only loop ranges wholly inside a single modulation span. Keep norm and rounding unchanged.
+            def fill_at(first, step, count):
+                from .row_loop_triton import copy_rows_at
+                end = first + (x.shape[0] - first - count) // step * step + count
+                for start, stop, row in segments:
+                    if start <= first and end <= stop:
+                        return lambda counter: norm_modulate([copy_rows_at(x, counter, first, step, count)], norm, shift, scale, [(0, count, row)])
+            source.fill_at = fill_at
     return source
 
 
@@ -210,6 +220,24 @@ def gather_rows(x, index, count, counter=None, first=0, step=0):
         return None
     from . import row_loop_triton
     return row_loop_triton.gather_rows(x, index, count, counter, first, step)
+
+
+def frame_transform_4x4_(x, matrices, frame_rows):
+    """Right-multiply groups of four channels by each frame's matrix, in FP32.
+
+    x is a borrowed (batch, tokens, heads, channels) view, possibly a suffix.
+    Keep the per-frame matmul for strict precision and unsupported layouts.
+    """
+    fast = (_triton is not None and cuda_inference(x, dtypes=(torch.bfloat16, torch.float16), approximate=True)
+            and x.ndim == 4 and x.shape[0] == 1 and x.stride(-1) == 1 and x.shape[-1] % 4 == 0
+            and x.numel() > 0 and x.shape[1] == len(matrices) * frame_rows
+            and matrices.shape[1:] == (4, 4) and matrices.dtype == torch.float32 and matrices.device == x.device)
+    if choose("Frame Transform 4x4", owned_triton=fast):
+        return _triton.frame_transform_4x4_(x, matrices, frame_rows)
+    for frame, matrix in enumerate(matrices):
+        part = x[:, frame * frame_rows:(frame + 1) * frame_rows]
+        part.copy_((part.float().unflatten(-1, (-1, 4)) @ matrix).flatten(-2))
+    return x
 
 
 def scatter_rows_(x, index, y, add=False, counter=None, first=0, step=0):
@@ -268,14 +296,27 @@ def rms_norm_modulate_source(rows, eps, shift, scale, span=0):
     return source
 
 
-def mean_square_scale_(rows, squares, eps, weight):
+def mean_square_scale_(rows, squares, eps, weight, *, interleaved_rope=None):
     """rows.mul_(squares.add(eps).rsqrt_()).mul_(weight) in one pass, bit-identical (an RMSNorm over all heads applied to a group of
-    heads from statistics taken beforehand): rows (B, T, C), squares (B, T, 1) FP32 or None to compute them from rows, weight (C,)."""
+    heads from statistics taken beforehand): rows (B, T, C), squares (B, T, 1) FP32 or None to compute them from rows, weight (C,).
+    Optional interleaved rotation after rounding the normalized rows to their original dtype."""
+    if interleaved_rope is not None:
+        rope = interleaved_rope
+        if (squares is None and _triton is not None and rows.ndim == 3 and rows.shape[0] == 1 and rows.shape[2] == 1536
+                and 16 <= rows.shape[1] and rows.numel() < 2**31 and rows.is_contiguous()
+                and weight.shape == rows.shape[2:] and weight.is_contiguous() and weight.device == rows.device
+                and rope.shape == (1, rows.shape[1], 1, 64, 2) and rope.dtype == torch.float32 and rope.is_contiguous()
+                and rope.device == rows.device and cuda_inference(rows, dtypes=_LORA_DTYPES)
+                and choose("Row Mean-Square Scale and Rotary Embedding", owned_triton=True)):
+            return _triton.row_mean_square_scale_(rows, eps, weight, rope)
+        mean_square_scale_(rows, squares, eps, weight)
+        rounded_norm_rope_(rows.unflatten(2, (-1, 2 * rope.size(-2))), rope, interleaved=True)
+        return rows
     if squares is None:
         # Whole rows. Keep both roundings of the original path and the order of its FP32 reduction.
         if (_triton is not None and cuda_inference(rows, dtypes=_LORA_DTYPES) and rows.ndim == 3 and rows.is_contiguous()
-                and rows.shape[2] == 3072 and 16 * 3072 <= rows.numel() < 2**31
-                and weight.shape == (3072,) and weight.is_contiguous() and weight.device == rows.device
+                and rows.shape[2] in (1536, 3072) and 16 * rows.shape[2] <= rows.numel() < 2**31
+                and weight.shape == rows.shape[2:] and weight.is_contiguous() and weight.device == rows.device
                 and choose("Row Mean-Square Scale", owned_triton=True)):
             return _triton.row_mean_square_scale_(rows, eps, weight)
         squares = rows.to(dtype=torch.float32, copy=True).square_().mean(dim=-1, keepdim=True)
@@ -569,6 +610,19 @@ def project(layer, x_list, residual=None, gate=None, segments=None, lora_rows=No
 SEGMENT_GATED_GEMM = True  # comparison switch: False runs one linear per segment
 
 
+def _add_scaled_rows_(target, y, scale):
+    """addcmul_ with one contiguous gate vector broadcast over consecutive rows."""
+    if (_triton is not None and target.ndim == 2 and target.shape == y.shape and scale.shape == target.shape[1:]
+            and target.dtype == y.dtype == scale.dtype and target.device == y.device == scale.device
+            and target.numel() >= 65536 and target.shape[1] == 1536
+            and target.is_contiguous() and y.is_contiguous() and scale.is_contiguous()
+            and cuda_inference(target, dtypes=_LORA_DTYPES) and choose("Gated Row Addition", owned_triton=True)):
+        from . import row_loop_triton
+        row_loop_triton.residual_add_at(target, y, scale, None, 0, 0)
+    else:
+        target.addcmul_(y, scale)
+
+
 def gated_linear(layer, x_list, residual, gate, segments):
     """residual[start:stop] += gate[row] * layer(x[start:stop]) for each segment (start, stop, row), written into residual: the INT8
     backend's residual epilogue (one rounding) where the layer supports it, else the layer's output scaled and added in place."""
@@ -585,7 +639,7 @@ def gated_linear(layer, x_list, residual, gate, segments):
                 if out is not target:
                     target.copy_(out)
             else:
-                target.addcmul_(layer(x[start:stop]), gate[row].to(residual.dtype))
+                _add_scaled_rows_(target, layer(x[start:stop]), gate[row].to(residual.dtype))
     return residual
 
 
@@ -899,7 +953,7 @@ def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None
         elif scale is None:
             target.add_(y)
         else:
-            target.addcmul_(y, scale)
+            _add_scaled_rows_(target, y, scale)
 
     with int8_backend.chunked_rows():  # the chunks are sized here: the INT8 kernels take each one whole
         loops = not _mlp_probing and cuda_graphs.recording() and cuda_graphs.loop_available(out.device)
@@ -1255,6 +1309,17 @@ def paired_rope_(x, cosine, sine, scratch=None, *, interleaved=False):
     first.mul_(cosine).addcmul_(second, sine, value=-1)
     second.mul_(cosine).addcmul_(scratch, sine)
     return x
+
+
+def paired_qk_rope_(x, cosine, sine):
+    """Interleaved rotation of adjacent Q/K heads in B,T,H,D order, rounding the cosine product to the projection dtype."""
+    cosine, sine = cosine.to(x), sine.to(x)
+    if (_qk_quant is not None and cuda_inference(x) and x.size(-1) == 64 and x.stride(-1) == 1
+            and cosine.shape == sine.shape == (x.size(1), x.size(-1) // 2)
+            and choose("Paired Q/K RoPE", owned_triton=True)):
+        _qk_quant.paired_qk_(x, cosine, sine)
+    else:
+        paired_rope_(x, cosine[:, None], sine[:, None], interleaved=True)
 
 
 def interleaved_rope(x_list, freqs):

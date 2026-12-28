@@ -24,6 +24,7 @@ DEEPY_RESERVED_RAM_KEY = "deepy_reserved_ram"  # Deepy's language model kept in 
 DEEPY_VOICE_LANGUAGE_KEY = "deepy_voice_language"
 DEEPY_MODEL_SPEED_KEY = "deepy_model_speed"
 DEEPY_MODEL_SIZE_KEY = "deepy_model_size"
+DEEPY_MODEL_DOWNLOADS_KEY = "deepy_model_downloads"
 DEEPY_TOOL_GEN_IMAGE_KEY = "deepy_tool_gen_image"
 DEEPY_TOOL_EDIT_IMAGE_KEY = "deepy_tool_edit_image"
 DEEPY_TOOL_GEN_VIDEO_KEY = "deepy_tool_gen_video"
@@ -818,6 +819,7 @@ def get_deepy_default_runtime_config() -> dict[str, Any]:
         DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY: DEEPY_PRIME_GUIDANCE_DEFAULT,
         DEEPY_MODEL_SPEED_KEY: "fast",
         DEEPY_MODEL_SIZE_KEY: "smaller",
+        DEEPY_MODEL_DOWNLOADS_KEY: "all",
         DEEPY_PRIME_MCP_SERVERS_KEY: {},
         DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY: DEEPY_MCP_AUTO_DISCOVER_PATHS_DEFAULT,
         DEEPY_ALLOW_READ_FILE_SYSTEM_KEY: DEEPY_ALLOW_READ_FILE_SYSTEM_DEFAULT,
@@ -850,6 +852,8 @@ class LocalEngine:
     quantization: str
     context_tokens: int
     speculative_method: str
+    reserved_ram: str | None = None  # None inherits Deepy's setting, including any expert policy.
+    q4_kv_cache: bool = False  # Require four-bit keys and values, preserving a selected Q4 variant and exact window.
 
     def apply(self, config):
         from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, speculative_decoding_config
@@ -857,6 +861,12 @@ class LocalEngine:
         model = local_enhancer_id(self.engine, fallback=0)
         if model not in PRIME_ENHANCER_IDS:
             raise ValueError(f"Unknown local Deepy Prime engine {self.engine}")
+        if self.reserved_ram is not None:
+            config = {**config, DEEPY_RESERVED_RAM_KEY: normalize_deepy_reserved_ram(self.reserved_ram)}
+        if self.q4_kv_cache:
+            body, exact = split_deepy_kv_cache_quantization(config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY))
+            if body not in ("q4", "q4_1"):
+                config = {**config, DEEPY_KV_CACHE_QUANTIZATION_KEY: join_deepy_kv_cache_quantization("q4", exact)}
         return {**config, LLM_CONFIG_KEY: {**(config.get(LLM_CONFIG_KEY) or {}), "deepy": self.engine},
                 "enhancer_enabled": model, "prompt_enhancer_quantization": self.quantization,
                 DEEPY_CONTEXT_TOKENS_KEY: self.context_tokens, DEEPY_COMPACTION_TYPE_KEY: DEEPY_COMPACTION_TYPE_SUMMARIZE,
@@ -889,7 +899,8 @@ def engine_key(config):
     edit = bool(config.get(DEEPY_QWEN38_UNCENSORED_KEY, True)) if quantization in ("gguf_tq1", "gguf_ptq1_25") else None
     return (resolve_role_engine(config, "deepy"), config.get("enhancer_enabled", 0), quantization,
             normalize_deepy_context_tokens(config.get(DEEPY_CONTEXT_TOKENS_KEY)), config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_KV_CACHE_QUANTIZATION_DEFAULT),
-            split_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)), edit)
+            split_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)), edit,
+            deepy_reserved_ram(config))  # permanent pins are planned at model load, even for the same checkpoint
 
 
 def get_deepy_runtime_config() -> dict[str, Any]:
