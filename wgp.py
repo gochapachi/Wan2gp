@@ -15575,7 +15575,8 @@ def n8n_generate_api(prompt, model_type="Wan2.1-T2V-1.3B", resolution="832x480",
                     audio_guide=None, audio_guide2=None, alt_prompt="", image_prompt_type="Image Prompt",
                     video_prompt_type="Video Prompt", audio_prompt_type="",
                     model_mode=None, custom_settings=None, spatial_upsampler_parameters=None,
-                    spatial_upsampler_param=None, spatial_upsampler_param2=None):
+                    spatial_upsampler_param=None, spatial_upsampler_param2=None,
+                    spatial_upsampling="", activated_loras=None, loras_multipliers=None):
     """
     Dedicated API endpoint for n8n integration.
     Simplified interface that wraps the complex generate_media function.
@@ -15769,8 +15770,8 @@ def n8n_generate_api(prompt, model_type="Wan2.1-T2V-1.3B", resolution="832x480",
             "skip_steps_cache_type": "",
             "skip_steps_multiplier": 1.0,
             "skip_steps_start_step_perc": 0.0,
-            "activated_loras": [],
-            "loras_multipliers": [],
+            "activated_loras": activated_loras if activated_loras else [],
+            "loras_multipliers": loras_multipliers if loras_multipliers else [],
             "image_prompt_type": image_prompt_type,
             "image_start": image_start,
             "image_end": image_end,
@@ -15818,7 +15819,7 @@ def n8n_generate_api(prompt, model_type="Wan2.1-T2V-1.3B", resolution="832x480",
             "image_refs_relative_size": ui_defaults.get("image_refs_relative_size", 100.0),
             "remove_background_images_ref": False,
             "temporal_upsampling": "",
-            "spatial_upsampling": "",
+            "spatial_upsampling": spatial_upsampling or "",
             "spatial_upsampler_prompt": "",
             "spatial_upsampler_reference_images": [],
             "spatial_upsampler_param": spatial_upsampler_param if spatial_upsampler_param is not None else (spatial_upsampler_parameters or {}).get("spatial_upsampler_param", ui_defaults.get("spatial_upsampler_param", 1)),
@@ -16176,7 +16177,10 @@ def mount_n8n_and_outputs(app):
                     custom_settings=data.get("custom_settings"),
                     spatial_upsampler_parameters=data.get("spatial_upsampler_parameters"),
                     spatial_upsampler_param=data.get("spatial_upsampler_param"),
-                    spatial_upsampler_param2=data.get("spatial_upsampler_param2")
+                    spatial_upsampler_param2=data.get("spatial_upsampler_param2"),
+                    spatial_upsampling=data.get("spatial_upsampling", ""),
+                    activated_loras=data.get("activated_loras"),
+                    loras_multipliers=data.get("loras_multipliers")
                 )
             
                 if not isinstance(result_url, str) or not result_url or "Generation failed" in result_url or "Error:" in result_url:
